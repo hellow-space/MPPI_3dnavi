@@ -1,0 +1,49 @@
+{
+  "current_time_correlation": -0.5513463395663162,
+  "source_time_proxy_correlation": 0.46356970262147956,
+  "caveat": "Latest received IMU timestamp is a proxy, not the logged processed-scan stamp. Missing chassis mode and ground truth prevent a calibrated delay or unique causal attribution.",
+  "landmarks": [
+    {
+      "source_s": 94,
+      "callback_s": 143.56738948822021,
+      "age_s": 49.56813597679138
+    },
+    {
+      "source_s": 114.828,
+      "callback_s": 174.59510254859924,
+      "age_s": 59.76548099517822
+    },
+    {
+      "source_s": 124.848,
+      "callback_s": 189.20876049995422,
+      "age_s": 64.35941410064697
+    },
+    {
+      "source_s": 129.918,
+      "callback_s": 196.6129446029663,
+      "age_s": 66.69253420829773
+    },
+    {
+      "source_s": 145,
+      "callback_s": 218.34441351890564,
+      "age_s": 73.34475016593933
+    },
+    {
+      "source_s": 160,
+      "callback_s": 240.25427627563477,
+      "age_s": 80.2543408870697
+    }
+  ],
+  "yaw_windows": [
+    {
+      "start_s": 114.828,
+      "end_s": 124.848,
+      "delta_deg": 0.008565644450401049
+    },
+    {
+      "start_s": 174.5951,
+      "end_s": 189.2088,
+      "delta_deg": 433.10504857342914
+    }
+  ]
+}

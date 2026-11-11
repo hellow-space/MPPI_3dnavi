@@ -1,0 +1,82 @@
+{
+  "additional": {
+    "initial_pose_span_xyz_m": [
+      0.008697995254413948,
+      0.00860572336684129,
+      0.005808986042918962
+    ],
+    "initial_yaw_span_deg": 0.0645002898401478,
+    "first_xy_departure_over_5cm_s": 145.294054935,
+    "moving_net_displacement_m": 0.8311206217197785,
+    "moving_xy_length_m": 13.207615642342668,
+    "goal_start_end_distance_m": [
+      11.493027727736784,
+      10.700988637357781
+    ],
+    "frozen_first_plan_error_m": {
+      "p50": 0.029123776796461418,
+      "p95": 1.1116346474591494,
+      "max": 1.9676094743791899
+    },
+    "follow_command_active_rate_hz": 20.008479596460848,
+    "follow_command_interval_s": {
+      "p50": 0.04994195900000875,
+      "p95": 0.058947652599999845,
+      "max": 0.08387021900000491
+    },
+    "follow_gap_over_100ms_count": 0,
+    "final_command_zero_before_navigation": true,
+    "final_nonzero_before_navigation_count": 0,
+    "imu_raw_to_warning_corrected_stamp_difference_s_max": 1.1920928955078125e-06,
+    "approximate_scan_backlog_growth_s": 63.097599782
+  },
+  "alignment": {
+    "current_time_correlation": -0.5513463395663162,
+    "source_time_proxy_correlation": 0.46356970262147956,
+    "caveat": "Latest received IMU timestamp is a proxy, not the logged processed-scan stamp. Missing chassis mode and ground truth prevent a calibrated delay or unique causal attribution.",
+    "landmarks": [
+      {
+        "source_s": 94,
+        "callback_s": 143.56738948822021,
+        "age_s": 49.56813597679138
+      },
+      {
+        "source_s": 114.828,
+        "callback_s": 174.59510254859924,
+        "age_s": 59.76548099517822
+      },
+      {
+        "source_s": 124.848,
+        "callback_s": 189.20876049995422,
+        "age_s": 64.35941410064697
+      },
+      {
+        "source_s": 129.918,
+        "callback_s": 196.6129446029663,
+        "age_s": 66.69253420829773
+      },
+      {
+        "source_s": 145,
+        "callback_s": 218.34441351890564,
+        "age_s": 73.34475016593933
+      },
+      {
+        "source_s": 160,
+        "callback_s": 240.25427627563477,
+        "age_s": 80.2543408870697
+      }
+    ],
+    "yaw_windows": [
+      {
+        "start_s": 114.828,
+        "end_s": 124.848,
+        "delta_deg": 0.008565644450401049
+      },
+      {
+        "start_s": 174.5951,
+        "end_s": 189.2088,
+        "delta_deg": 433.10504857342914
+      }
+    ]
+  }
+}

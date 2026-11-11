@@ -1,0 +1,252 @@
+{
+  "n": 24,
+  "raw_points_p50": 17664.5,
+  "voxel_10cm_cells_p50": 12990.0,
+  "voxel_10cm_cells_p05_p95": [
+    12527.4,
+    13998.749999999998
+  ],
+  "rows": [
+    {
+      "t_s": 0.043252186,
+      "raw_points": 17784,
+      "voxel_unique_cells": {
+        "0.05": 15562,
+        "0.1": 13008,
+        "0.15": 11134
+      },
+      "matched_tf_receipt_difference_s": -0.122397808
+    },
+    {
+      "t_s": 9.745587415,
+      "raw_points": 17618,
+      "voxel_unique_cells": {
+        "0.05": 15575,
+        "0.1": 12966,
+        "0.15": 11136
+      },
+      "matched_tf_receipt_difference_s": 0.00799035399999859
+    },
+    {
+      "t_s": 19.439489157,
+      "raw_points": 17403,
+      "voxel_unique_cells": {
+        "0.05": 15256,
+        "0.1": 12719,
+        "0.15": 10950
+      },
+      "matched_tf_receipt_difference_s": 0.017699926999998894
+    },
+    {
+      "t_s": 28.86182367,
+      "raw_points": 17606,
+      "voxel_unique_cells": {
+        "0.05": 15417,
+        "0.1": 12903,
+        "0.15": 11098
+      },
+      "matched_tf_receipt_difference_s": 0.018000287999999642
+    },
+    {
+      "t_s": 39.299813587,
+      "raw_points": 17344,
+      "voxel_unique_cells": {
+        "0.05": 15136,
+        "0.1": 12513,
+        "0.15": 10664
+      },
+      "matched_tf_receipt_difference_s": 0.02319106899999923
+    },
+    {
+      "t_s": 50.012688792,
+      "raw_points": 17741,
+      "voxel_unique_cells": {
+        "0.05": 15493,
+        "0.1": 12886,
+        "0.15": 11064
+      },
+      "matched_tf_receipt_difference_s": 0.01683180499999537
+    },
+    {
+      "t_s": 60.459630925,
+      "raw_points": 17741,
+      "voxel_unique_cells": {
+        "0.05": 15438,
+        "0.1": 12780,
+        "0.15": 10842
+      },
+      "matched_tf_receipt_difference_s": 0.012354676999997594
+    },
+    {
+      "t_s": 70.941193516,
+      "raw_points": 17571,
+      "voxel_unique_cells": {
+        "0.05": 15495,
+        "0.1": 12964,
+        "0.15": 11083
+      },
+      "matched_tf_receipt_difference_s": 0.012303571999993324
+    },
+    {
+      "t_s": 81.650155128,
+      "raw_points": 17715,
+      "voxel_unique_cells": {
+        "0.05": 15335,
+        "0.1": 12744,
+        "0.15": 10907
+      },
+      "matched_tf_receipt_difference_s": 0.014544951999994282
+    },
+    {
+      "t_s": 92.396177048,
+      "raw_points": 17940,
+      "voxel_unique_cells": {
+        "0.05": 15771,
+        "0.1": 13163,
+        "0.15": 11230
+      },
+      "matched_tf_receipt_difference_s": 0.017340172999993797
+    },
+    {
+      "t_s": 102.975734912,
+      "raw_points": 17563,
+      "voxel_unique_cells": {
+        "0.05": 15439,
+        "0.1": 12864,
+        "0.15": 10995
+      },
+      "matched_tf_receipt_difference_s": 0.011691873999993163
+    },
+    {
+      "t_s": 113.576742176,
+      "raw_points": 17770,
+      "voxel_unique_cells": {
+        "0.05": 15695,
+        "0.1": 13206,
+        "0.15": 11385
+      },
+      "matched_tf_receipt_difference_s": 0.013815265999994608
+    },
+    {
+      "t_s": 124.179964275,
+      "raw_points": 16964,
+      "voxel_unique_cells": {
+        "0.05": 15034,
+        "0.1": 12609,
+        "0.15": 10847
+      },
+      "matched_tf_receipt_difference_s": 0.013920677000001547
+    },
+    {
+      "t_s": 134.703553962,
+      "raw_points": 17718,
+      "voxel_unique_cells": {
+        "0.05": 15524,
+        "0.1": 13003,
+        "0.15": 11077
+      },
+      "matched_tf_receipt_difference_s": 0.01580422200001408
+    },
+    {
+      "t_s": 145.308085952,
+      "raw_points": 17932,
+      "voxel_unique_cells": {
+        "0.05": 15908,
+        "0.1": 13206,
+        "0.15": 11200
+      },
+      "matched_tf_receipt_difference_s": 0.01403101700000775
+    },
+    {
+      "t_s": 157.852154287,
+      "raw_points": 17672,
+      "voxel_unique_cells": {
+        "0.05": 16266,
+        "0.1": 14082,
+        "0.15": 12236
+      },
+      "matched_tf_receipt_difference_s": 0.01434472200000414
+    },
+    {
+      "t_s": 170.670328676,
+      "raw_points": 17667,
+      "voxel_unique_cells": {
+        "0.05": 15784,
+        "0.1": 13527,
+        "0.15": 11657
+      },
+      "matched_tf_receipt_difference_s": 0.017450096000004578
+    },
+    {
+      "t_s": 183.153532154,
+      "raw_points": 17807,
+      "voxel_unique_cells": {
+        "0.05": 16665,
+        "0.1": 14310,
+        "0.15": 12209
+      },
+      "matched_tf_receipt_difference_s": 0.015564503000007335
+    },
+    {
+      "t_s": 195.34717524,
+      "raw_points": 17427,
+      "voxel_unique_cells": {
+        "0.05": 15456,
+        "0.1": 13283,
+        "0.15": 11639
+      },
+      "matched_tf_receipt_difference_s": 0.017889917000019295
+    },
+    {
+      "t_s": 207.403443948,
+      "raw_points": 16960,
+      "voxel_unique_cells": {
+        "0.05": 14060,
+        "0.1": 11895,
+        "0.15": 10447
+      },
+      "matched_tf_receipt_difference_s": 0.015257261999977345
+    },
+    {
+      "t_s": 219.558817595,
+      "raw_points": 17823,
+      "voxel_unique_cells": {
+        "0.05": 15913,
+        "0.1": 13330,
+        "0.15": 11376
+      },
+      "matched_tf_receipt_difference_s": 0.019687731999994185
+    },
+    {
+      "t_s": 231.930607321,
+      "raw_points": 17641,
+      "voxel_unique_cells": {
+        "0.05": 15696,
+        "0.1": 13391,
+        "0.15": 11493
+      },
+      "matched_tf_receipt_difference_s": 0.01871432600000844
+    },
+    {
+      "t_s": 243.915660069,
+      "raw_points": 17662,
+      "voxel_unique_cells": {
+        "0.05": 15629,
+        "0.1": 13060,
+        "0.15": 11134
+      },
+      "matched_tf_receipt_difference_s": 0.013084300000002713
+    },
+    {
+      "t_s": 256.429067146,
+      "raw_points": 17325,
+      "voxel_unique_cells": {
+        "0.05": 15129,
+        "0.1": 12977,
+        "0.15": 11352
+      },
+      "matched_tf_receipt_difference_s": 0.015320017000021835
+    }
+  ],
+  "caveat": "Inverse-transformed registered clouds provide an approximate voxel population, not actual historical feats_down_size or ICP timing; TF pairing and float-boundary differences remain."
+}

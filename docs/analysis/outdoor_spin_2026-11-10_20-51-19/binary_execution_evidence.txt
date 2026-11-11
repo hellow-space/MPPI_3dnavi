@@ -1,0 +1,214 @@
+
+/home/nvidia/wsnew/ws_livox/build/fast_livo/fastlivo_mapping：     文件格式 elf64-littleaarch64
+
+
+Disassembly of section .text:
+
+000000000004c8e0 <LIVMapper::run(std::shared_ptr<rclcpp::Node>&)>:
+   4c8e0:	d10283ff 	sub	sp, sp, #0xa0
+   4c8e4:	b0000981 	adrp	x1, 17d000 <_GLOBAL_OFFSET_TABLE_+0x7c0>
+   4c8e8:	d2890002 	mov	x2, #0x4800                	// #18432
+   4c8ec:	a9047bfd 	stp	x29, x30, [sp, #64]
+   4c8f0:	910103fd 	add	x29, sp, #0x40
+   4c8f4:	f9476021 	ldr	x1, [x1, #3776]
+   4c8f8:	a90553f3 	stp	x19, x20, [sp, #80]
+   4c8fc:	aa0003f3 	mov	x19, x0
+   4c900:	a9065bf5 	stp	x21, x22, [sp, #96]
+   4c904:	8b020016 	add	x22, x0, x2
+   4c908:	910043f5 	add	x21, sp, #0x10
+   4c90c:	a90763f7 	stp	x23, x24, [sp, #112]
+   4c910:	b0000997 	adrp	x23, 17d000 <_GLOBAL_OFFSET_TABLE_+0x7c0>
+   4c914:	a9086bf9 	stp	x25, x26, [sp, #128]
+   4c918:	d281a819 	mov	x25, #0xd40                 	// #3392
+   4c91c:	f2a00079 	movk	x25, #0x3, lsl #16
+   4c920:	f9004bfb 	str	x27, [sp, #144]
+   4c924:	f9400020 	ldr	x0, [x1]
+   4c928:	f9001fe0 	str	x0, [sp, #56]
+   4c92c:	d2800000 	mov	x0, #0x0                   	// #0
+   4c930:	97ff7a6c 	bl	2b2e0 <std::chrono::_V2::system_clock::now()@plt>
+   4c934:	f943dafa 	ldr	x26, [x23, #1968]
+   4c938:	aa0003f8 	mov	x24, x0
+   4c93c:	f9001be0 	str	x0, [sp, #48]
+   4c940:	aa1503e0 	mov	x0, x21
+   4c944:	a9017fff 	stp	xzr, xzr, [sp, #16]
+   4c948:	97ff7da2 	bl	2bfd0 <rclcpp::ok(std::shared_ptr<rclcpp::Context>)@plt>
+   4c94c:	f9400ffb 	ldr	x27, [sp, #24]
+   4c950:	12001c14 	and	w20, w0, #0xff
+   4c954:	b400011b 	cbz	x27, 4c974 <LIVMapper::run(std::shared_ptr<rclcpp::Node>&)+0x94>
+   4c958:	39400340 	ldrb	w0, [x26]
+   4c95c:	34000ba0 	cbz	w0, 4cad0 <LIVMapper::run(std::shared_ptr<rclcpp::Node>&)+0x1f0>
+   4c960:	b9400b60 	ldr	w0, [x27, #8]
+   4c964:	51000401 	sub	w1, w0, #0x1
+   4c968:	b9000b61 	str	w1, [x27, #8]
+   4c96c:	7100041f 	cmp	w0, #0x1
+   4c970:	54000480 	b.eq	4ca00 <LIVMapper::run(std::shared_ptr<rclcpp::Node>&)+0x120>  // b.none
+   4c974:	34000694 	cbz	w20, 4ca44 <LIVMapper::run(std::shared_ptr<rclcpp::Node>&)+0x164>
+   4c978:	a95686c0 	ldp	x0, x1, [x22, #360]
+   4c97c:	a90107e0 	stp	x0, x1, [sp, #16]
+   4c980:	b40000e1 	cbz	x1, 4c99c <LIVMapper::run(std::shared_ptr<rclcpp::Node>&)+0xbc>
+   4c984:	f943dae0 	ldr	x0, [x23, #1968]
+   4c988:	39400000 	ldrb	w0, [x0]
+   4c98c:	340009a0 	cbz	w0, 4cac0 <LIVMapper::run(std::shared_ptr<rclcpp::Node>&)+0x1e0>
+   4c990:	b9400820 	ldr	w0, [x1, #8]
+   4c994:	11000400 	add	w0, w0, #0x1
+   4c998:	b9000820 	str	w0, [x1, #8]
+   4c99c:	aa1503e0 	mov	x0, x21
+   4c9a0:	97ff7e08 	bl	2c1c0 <rclcpp::spin_some(std::shared_ptr<rclcpp::Node>)@plt>
+   4c9a4:	f9400ff4 	ldr	x20, [sp, #24]
+   4c9a8:	b4000134 	cbz	x20, 4c9cc <LIVMapper::run(std::shared_ptr<rclcpp::Node>&)+0xec>
+   4c9ac:	f943dae0 	ldr	x0, [x23, #1968]
+   4c9b0:	39400000 	ldrb	w0, [x0]
+   4c9b4:	34000cc0 	cbz	w0, 4cb4c <LIVMapper::run(std::shared_ptr<rclcpp::Node>&)+0x26c>
+   4c9b8:	b9400a80 	ldr	w0, [x20, #8]
+   4c9bc:	51000401 	sub	w1, w0, #0x1
+   4c9c0:	b9000a81 	str	w1, [x20, #8]
+   4c9c4:	7100041f 	cmp	w0, #0x1
+   4c9c8:	54000a00 	b.eq	4cb08 <LIVMapper::run(std::shared_ptr<rclcpp::Node>&)+0x228>  // b.none
+   4c9cc:	d2857300 	mov	x0, #0x2b98                	// #11160
+   4c9d0:	8b000261 	add	x1, x19, x0
+   4c9d4:	aa1303e0 	mov	x0, x19
+   4c9d8:	97fff9c3 	bl	4b0e4 <LIVMapper::sync_packages(LidarMeasureGroup&)>
+   4c9dc:	72001c1f 	tst	w0, #0xff
+   4c9e0:	54000540 	b.eq	4ca88 <LIVMapper::run(std::shared_ptr<rclcpp::Node>&)+0x1a8>  // b.none
+   4c9e4:	aa1303e0 	mov	x0, x19
+   4c9e8:	97ff965f 	bl	32364 <LIVMapper::handleFirstFrame()>
+   4c9ec:	aa1303e0 	mov	x0, x19
+   4c9f0:	97ffd144 	bl	40f00 <LIVMapper::processImu()>
+   4c9f4:	aa1303e0 	mov	x0, x19
+   4c9f8:	97fff4ba 	bl	49ce0 <LIVMapper::stateEstimationAndMapping()>
+   4c9fc:	17ffffd1 	b	4c940 <LIVMapper::run(std::shared_ptr<rclcpp::Node>&)+0x60>
+   4ca00:	f9400361 	ldr	x1, [x27]
+   4ca04:	aa1b03e0 	mov	x0, x27
+   4ca08:	f9400821 	ldr	x1, [x1, #16]
+   4ca0c:	d63f0020 	blr	x1
+   4ca10:	f943dae0 	ldr	x0, [x23, #1968]
+   4ca14:	39400000 	ldrb	w0, [x0]
+   4ca18:	34000a20 	cbz	w0, 4cb5c <LIVMapper::run(std::shared_ptr<rclcpp::Node>&)+0x27c>
+   4ca1c:	b9400f60 	ldr	w0, [x27, #12]
+   4ca20:	51000401 	sub	w1, w0, #0x1
+   4ca24:	b9000f61 	str	w1, [x27, #12]
+   4ca28:	7100041f 	cmp	w0, #0x1
+   4ca2c:	54fffa41 	b.ne	4c974 <LIVMapper::run(std::shared_ptr<rclcpp::Node>&)+0x94>  // b.any
+   4ca30:	f9400361 	ldr	x1, [x27]
+   4ca34:	aa1b03e0 	mov	x0, x27
+   4ca38:	f9400c21 	ldr	x1, [x1, #24]
+   4ca3c:	d63f0020 	blr	x1
+   4ca40:	35fff9d4 	cbnz	w20, 4c978 <LIVMapper::run(std::shared_ptr<rclcpp::Node>&)+0x98>
+   4ca44:	aa1303e0 	mov	x0, x19
+   4ca48:	97ffc326 	bl	3d6e0 <LIVMapper::savePCD()>
+   4ca4c:	b0000980 	adrp	x0, 17d000 <_GLOBAL_OFFSET_TABLE_+0x7c0>
+   4ca50:	f9476000 	ldr	x0, [x0, #3776]
+   4ca54:	f9401fe2 	ldr	x2, [sp, #56]
+   4ca58:	f9400001 	ldr	x1, [x0]
+   4ca5c:	eb010042 	subs	x2, x2, x1
+   4ca60:	d2800001 	mov	x1, #0x0                   	// #0
+   4ca64:	540008c1 	b.ne	4cb7c <LIVMapper::run(std::shared_ptr<rclcpp::Node>&)+0x29c>  // b.any
+   4ca68:	a9447bfd 	ldp	x29, x30, [sp, #64]
+   4ca6c:	a94553f3 	ldp	x19, x20, [sp, #80]
+   4ca70:	a9465bf5 	ldp	x21, x22, [sp, #96]
+   4ca74:	a94763f7 	ldp	x23, x24, [sp, #112]
+   4ca78:	a9486bf9 	ldp	x25, x26, [sp, #128]
+   4ca7c:	f9404bfb 	ldr	x27, [sp, #144]
+   4ca80:	910283ff 	add	sp, sp, #0xa0
+   4ca84:	d65f03c0 	ret
+   4ca88:	97ff7a16 	bl	2b2e0 <std::chrono::_V2::system_clock::now()@plt>
+   4ca8c:	8b190314 	add	x20, x24, x25
+   4ca90:	eb18001f 	cmp	x0, x24
+   4ca94:	5400026b 	b.lt	4cae0 <LIVMapper::run(std::shared_ptr<rclcpp::Node>&)+0x200>  // b.tstop
+   4ca98:	cb000281 	sub	x1, x20, x0
+   4ca9c:	f90007e1 	str	x1, [sp, #8]
+   4caa0:	f100003f 	cmp	x1, #0x0
+   4caa4:	5400020c 	b.gt	4cae4 <LIVMapper::run(std::shared_ptr<rclcpp::Node>&)+0x204>
+   4caa8:	91418718 	add	x24, x24, #0x61, lsl #12
+   4caac:	8b190001 	add	x1, x0, x25
+   4cab0:	912a0318 	add	x24, x24, #0xa80
+   4cab4:	eb18001f 	cmp	x0, x24
+   4cab8:	9a94c038 	csel	x24, x1, x20, gt
+   4cabc:	17ffffa1 	b	4c940 <LIVMapper::run(std::shared_ptr<rclcpp::Node>&)+0x60>
+   4cac0:	91002021 	add	x1, x1, #0x8
+   4cac4:	52800020 	mov	w0, #0x1                   	// #1
+   4cac8:	b8e00020 	ldaddal	w0, w0, [x1]
+   4cacc:	17ffffb4 	b	4c99c <LIVMapper::run(std::shared_ptr<rclcpp::Node>&)+0xbc>
+
+/home/nvidia/wsnew/ws_livox/build/fast_livo/fastlivo_mapping：     文件格式 elf64-littleaarch64
+
+
+Disassembly of section .text:
+
+0000000000044470 <LIVMapper::publish_odometry(std::shared_ptr<rclcpp::Publisher<nav_msgs::msg::Odometry_<std::allocator<void> >, std::allocator<void> > > const&)+0x84>:
+   44470:	b0000721 	adrp	x1, 129000 <typeinfo name for rclcpp::NodeOptions+0xd68>
+   44474:	f9406682 	ldr	x2, [x20, #200]
+   44478:	910ae023 	add	x3, x1, #0x2b8
+   4447c:	8b0d0260 	add	x0, x19, x13
+   44480:	d2800144 	mov	x4, #0xa                   	// #10
+   44484:	d2800001 	mov	x1, #0x0                   	// #0
+   44488:	97ff9b42 	bl	2b190 <std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> >::_M_replace(unsigned long, unsigned long, char const*, unsigned long)@plt>
+   4448c:	aa1c03e8 	mov	x8, x28
+   44490:	f964b660 	ldr	x0, [x19, #18792]
+   44494:	97ff9e9b 	bl	2bf00 <rclcpp::Node::get_clock()@plt>
+   44498:	aa1603e8 	mov	x8, x22
+   4449c:	f94013e0 	ldr	x0, [sp, #32]
+   444a0:	97ff9f68 	bl	2c240 <rclcpp::Clock::now()@plt>
+   444a4:	aa1603e0 	mov	x0, x22
+   444a8:	97ff9a9e 	bl	2af20 <rclcpp::Time::operator builtin_interfaces::msg::Time_<std::allocator<void> >() const@plt>
+   444ac:	f9224e60 	str	x0, [x19, #17560]
+   444b0:	aa1603e0 	mov	x0, x22
+   444b4:	97ff9eab 	bl	2bf60 <rclcpp::Time::~Time()@plt>
+   444b8:	f94017e0 	ldr	x0, [sp, #40]
+   444bc:	b4000040 	cbz	x0, 444c4 <LIVMapper::publish_odometry(std::shared_ptr<rclcpp::Publisher<nav_msgs::msg::Odometry_<std::allocator<void> >, std::allocator<void> > > const&)+0xd8>
+   444c0:	97ffb138 	bl	309a0 <std::_Sp_counted_base<(__gnu_cxx::_Lock_policy)2>::_M_release()>
+   444c4:	3dcb2660 	ldr	q0, [x19, #11408]
+   444c8:	d00009c0 	adrp	x0, 17e000 <__data_start>
+   444cc:	911a0017 	add	x23, x0, #0x680
+   444d0:	3dd1e264 	ldr	q4, [x19, #18304]
+   444d4:	910022f5 	add	x21, x23, #0x8
+   444d8:	3dcb2263 	ldr	q3, [x19, #11392]
+   444dc:	3dd1e662 	ldr	q2, [x19, #18320]
+
+/home/nvidia/wsnew/ws_livox/install/livox_ros_driver2/lib/liblivox_ros_driver2.so：     文件格式 elf64-littleaarch64
+
+
+Disassembly of section .text:
+
+000000000018b24c <livox_ros::PubHandler::GetEthPacketTimestamp(unsigned char, unsigned char*, unsigned char)>:
+  18b24c:	d10103ff 	sub	sp, sp, #0x40
+  18b250:	a9037bfd 	stp	x29, x30, [sp, #48]
+  18b254:	9100c3fd 	add	x29, sp, #0x30
+  18b258:	39003fe0 	strb	w0, [sp, #15]
+  18b25c:	f90003e1 	str	x1, [sp]
+  18b260:	39003be2 	strb	w2, [sp, #14]
+  18b264:	d0000320 	adrp	x0, 1f1000 <vtable for rclcpp::Publisher<livox_ros_driver2::msg::CustomMsg_<std::allocator<void> >, std::allocator<void> >>
+  18b268:	f9478c00 	ldr	x0, [x0, #3864]
+  18b26c:	f9400001 	ldr	x1, [x0]
+  18b270:	f90017e1 	str	x1, [sp, #40]
+  18b274:	d2800001 	mov	x1, #0x0                   	// #0
+  18b278:	39403be1 	ldrb	w1, [sp, #14]
+  18b27c:	910083e0 	add	x0, sp, #0x20
+  18b280:	aa0103e2 	mov	x2, x1
+  18b284:	f94003e1 	ldr	x1, [sp]
+  18b288:	97fe7832 	bl	129350 <memcpy@plt>
+  18b28c:	39403fe0 	ldrb	w0, [sp, #15]
+  18b290:	7100041f 	cmp	w0, #0x1
+  18b294:	54000080 	b.eq	18b2a4 <livox_ros::PubHandler::GetEthPacketTimestamp(unsigned char, unsigned char*, unsigned char)+0x58>  // b.none
+  18b298:	39403fe0 	ldrb	w0, [sp, #15]
+  18b29c:	7100081f 	cmp	w0, #0x2
+  18b2a0:	54000061 	b.ne	18b2ac <livox_ros::PubHandler::GetEthPacketTimestamp(unsigned char, unsigned char*, unsigned char)+0x60>  // b.any
+  18b2a4:	f94013e0 	ldr	x0, [sp, #32]
+  18b2a8:	14000008 	b	18b2c8 <livox_ros::PubHandler::GetEthPacketTimestamp(unsigned char, unsigned char*, unsigned char)+0x7c>
+  18b2ac:	97fe8699 	bl	12cd10 <std::chrono::_V2::system_clock::now()@plt>
+  18b2b0:	f9000be0 	str	x0, [sp, #16]
+  18b2b4:	910043e0 	add	x0, sp, #0x10
+  18b2b8:	97fea096 	bl	133510 <std::chrono::time_point<std::chrono::_V2::system_clock, std::chrono::duration<long, std::ratio<1l, 1000000000l> > >::time_since_epoch() const@plt>
+  18b2bc:	f9000fe0 	str	x0, [sp, #24]
+  18b2c0:	910063e0 	add	x0, sp, #0x18
+  18b2c4:	97fe6bff 	bl	1262c0 <std::chrono::duration<long, std::ratio<1l, 1000000000l> >::count() const@plt>
+  18b2c8:	aa0003e1 	mov	x1, x0
+  18b2cc:	d0000320 	adrp	x0, 1f1000 <vtable for rclcpp::Publisher<livox_ros_driver2::msg::CustomMsg_<std::allocator<void> >, std::allocator<void> >>
+  18b2d0:	f9478c00 	ldr	x0, [x0, #3864]
+  18b2d4:	f94017e3 	ldr	x3, [sp, #40]
+  18b2d8:	f9400002 	ldr	x2, [x0]
+  18b2dc:	eb020063 	subs	x3, x3, x2
+  18b2e0:	d2800002 	mov	x2, #0x0                   	// #0
+  18b2e4:	54000040 	b.eq	18b2ec <livox_ros::PubHandler::GetEthPacketTimestamp(unsigned char, unsigned char*, unsigned char)+0xa0>  // b.none
+  18b2e8:	97fea2f6 	bl	133ec0 <__stack_chk_fail@plt>
+  18b2ec:	aa0103e0 	mov	x0, x1

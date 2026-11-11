@@ -1,0 +1,56 @@
+{
+  "n": 12,
+  "raw_points_p50": 13444.5,
+  "voxel_10cm_cells_p50": 4447.5,
+  "rows": [
+    {
+      "raw": 13433,
+      "voxel_10cm": 4416
+    },
+    {
+      "raw": 13059,
+      "voxel_10cm": 4378
+    },
+    {
+      "raw": 13864,
+      "voxel_10cm": 4484
+    },
+    {
+      "raw": 13341,
+      "voxel_10cm": 4507
+    },
+    {
+      "raw": 13493,
+      "voxel_10cm": 4475
+    },
+    {
+      "raw": 13456,
+      "voxel_10cm": 4447
+    },
+    {
+      "raw": 13540,
+      "voxel_10cm": 4525
+    },
+    {
+      "raw": 13248,
+      "voxel_10cm": 4440
+    },
+    {
+      "raw": 13592,
+      "voxel_10cm": 4374
+    },
+    {
+      "raw": 13577,
+      "voxel_10cm": 4460
+    },
+    {
+      "raw": 13366,
+      "voxel_10cm": 4448
+    },
+    {
+      "raw": 13380,
+      "voxel_10cm": 4397
+    }
+  ],
+  "caveat": "Current stationary scene, not yet confirmed by user as an indoor baseline. Registered-cloud inversion and voxel population are an estimate."
+}

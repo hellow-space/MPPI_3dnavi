@@ -1,0 +1,26 @@
+average delay: 0.617
+	min: 0.473s max: 0.779s std dev: 0.12579s window: 3
+average delay: 0.758
+	min: 0.473s max: 0.951s std dev: 0.14317s window: 8
+average delay: 0.764
+	min: 0.473s max: 0.951s std dev: 0.11654s window: 13
+average delay: 0.760
+	min: 0.473s max: 0.951s std dev: 0.09993s window: 19
+average delay: 0.761
+	min: 0.473s max: 0.951s std dev: 0.09059s window: 24
+average delay: 0.763
+	min: 0.599s max: 0.951s std dev: 0.06640s window: 30
+average delay: 0.748
+	min: 0.674s max: 0.863s std dev: 0.04560s window: 30
+average delay: 0.741
+	min: 0.674s max: 0.818s std dev: 0.03862s window: 30
+average delay: 0.744
+	min: 0.674s max: 0.818s std dev: 0.03743s window: 30
+average delay: 0.740
+	min: 0.674s max: 0.807s std dev: 0.03315s window: 30
+average delay: 0.742
+	min: 0.690s max: 0.799s std dev: 0.02930s window: 30
+average delay: 0.746
+	min: 0.672s max: 0.879s std dev: 0.04002s window: 30
+average delay: 0.739
+	min: 0.672s max: 0.879s std dev: 0.03992s window: 30

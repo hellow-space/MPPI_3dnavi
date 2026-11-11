@@ -1,0 +1,687 @@
+[fastlivo_mapping-1] [INFO] [1794400228.457938801] [laserMapping]: get imu at time: 1794400228.457592                
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 23      
+[fastlivo_mapping-1] [INFO] [1794400228.470900062] [laserMapping]: Get LiDAR, its header time: 1794400228.347033     
+[fastlivo_mapping-1] [INFO] [1794400228.471073157] [laserMapping]: get point cloud at time: 1794400228.347033        
+[fastlivo_mapping-1] [INFO] [1794400228.472004518] [laserMapping]: get imu at time: 1794400228.463650                
+[fastlivo_mapping-1] [ Preprocess ] Input point number: 20064                 
+[fastlivo_mapping-1] [ Preprocess ] Output point number: 13550                
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 24      
+[fastlivo_mapping-1] [ LIO ] Raw feature num: 13550, downsampled feature num:4531 effective feature num: 4455 average residual: 0.0267209                   
+[fastlivo_mapping-1] [ LIO ] Raw feature num: 13550, downsampled feature num:4531 effective feature num: 4451 average residual: 0.0266325                   
+[fastlivo_mapping-1] [ LIO ] Raw feature num: 13550, downsampled feature num:4531 effective feature num: 4450 average residual: 0.0266445                   
+[fastlivo_mapping-1] [ LIO ] Raw feature num: 13550, downsampled feature num:4531 effective feature num: 4450 average residual: 0.0266694                   
+[fastlivo_mapping-1] [ LIO ] Raw feature num: 13550, downsampled feature num:4531 effective feature num: 4450 average residual: 0.0266692                   
+[fastlivo_mapping-1] [ LIO ] Update Voxel Map   
+[fastlivo_mapping-1] [INFO] [1794400228.532557232] [laserMapping]: get imu at time: 1794400228.467860                
+[fastlivo_mapping-1] +-------------------------------------------------------------+   
+[fastlivo_mapping-1] |                         LIO Mapping Time                    |   
+[fastlivo_mapping-1] +-------------------------------------------------------------+   
+[fastlivo_mapping-1] | Algorithm Stage               | Time (secs)                 |   
+[fastlivo_mapping-1] +-------------------------------------------------------------+   
+[fastlivo_mapping-1] | DownSample                    | 0.001381                    |   
+[fastlivo_mapping-1] | ICP                           | 0.032674                    |   
+[fastlivo_mapping-1] | updateVoxelMap                | 0.001520                    |   
+[fastlivo_mapping-1] +-------------------------------------------------------------+   
+[fastlivo_mapping-1] | Current Total Time            | 0.039991                    |   
+[fastlivo_mapping-1] | Average Total Time            | 0.037097                    |   
+[fastlivo_mapping-1] +-------------------------------------------------------------+   
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 5       
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 6       
+[fastlivo_mapping-1] [INFO] [1794400228.532816057] [laserMapping]: get imu at time: 1794400228.473522                
+[fastlivo_mapping-1] [INFO] [1794400228.533223720] [laserMapping]: get imu at time: 1794400228.477685                
+[fastlivo_mapping-1] [INFO] [1794400228.533432847] [laserMapping]: get imu at time: 1794400228.483491                
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 7       
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 8       
+[fastlivo_mapping-1] [INFO] [1794400228.533648631] [laserMapping]: get imu at time: 1794400228.487677                
+[fastlivo_mapping-1] [INFO] [1794400228.533848574] [laserMapping]: get imu at time: 1794400228.493350                
+[fastlivo_mapping-1] [INFO] [1794400228.534049573] [laserMapping]: get imu at time: 1794400228.505269                
+[fastlivo_mapping-1] [INFO] [1794400228.534259053] [laserMapping]: get imu at time: 1794400228.505947                
+[fastlivo_mapping-1] [INFO] [1794400228.534425043] [laserMapping]: get imu at time: 1794400228.507731                
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 9       
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 10      
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 11      
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 12      
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 13      
+[fastlivo_mapping-1] [INFO] [1794400228.534665691] [laserMapping]: get imu at time: 1794400228.520451                
+[fastlivo_mapping-1] [INFO] [1794400228.534792992] [laserMapping]: get imu at time: 1794400228.521181                
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 14      
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 15      
+[fastlivo_mapping-1] [INFO] [1794400228.535055977] [laserMapping]: get imu at time: 1794400228.523812                
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 16      
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 17      
+[fastlivo_mapping-1] [INFO] [1794400228.535187886] [laserMapping]: get imu at time: 1794400228.527605                
+[fastlivo_mapping-1] [INFO] [1794400228.535470232] [laserMapping]: get imu at time: 1794400228.533394                
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 18      
+[fastlivo_mapping-1] [INFO] [1794400228.537889614] [laserMapping]: get imu at time: 1794400228.537544                
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 19      
+[fastlivo_mapping-1] [INFO] [1794400228.543881283] [laserMapping]: get imu at time: 1794400228.543371                
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 20      
+[fastlivo_mapping-1] [INFO] [1794400228.548087961] [laserMapping]: get imu at time: 1794400228.547554                
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 21      
+[fastlivo_mapping-1] [INFO] [1794400228.553770339] [laserMapping]: get imu at time: 1794400228.553384                
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 22      
+[fastlivo_mapping-1] [INFO] [1794400228.557971544] [laserMapping]: get imu at time: 1794400228.557643                
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 23      
+[fastlivo_mapping-1] [INFO] [1794400228.564147060] [laserMapping]: get imu at time: 1794400228.563552                
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 24      
+[fastlivo_mapping-1] [INFO] [1794400228.567476395] [laserMapping]: Get LiDAR, its header time: 1794400228.446907     
+[fastlivo_mapping-1] [INFO] [1794400228.567600399] [laserMapping]: get point cloud at time: 1794400228.446907        
+[fastlivo_mapping-1] [ Preprocess ] Input point number: 19872                 
+[fastlivo_mapping-1] [ Preprocess ] Output point number: 13332                
+[fastlivo_mapping-1] [ LIO ] Raw feature num: 13332, downsampled feature num:4483 effective feature num: 4408 average residual: 0.0272104                   
+[fastlivo_mapping-1] [ LIO ] Raw feature num: 13332, downsampled feature num:4483 effective feature num: 4411 average residual: 0.0273131                   
+[fastlivo_mapping-1] [ LIO ] Raw feature num: 13332, downsampled feature num:4483 effective feature num: 4410 average residual: 0.0272742                   
+[fastlivo_mapping-1] [ LIO ] Raw feature num: 13332, downsampled feature num:4483 effective feature num: 4411 average residual: 0.0272909                   
+[fastlivo_mapping-1] [ LIO ] Raw feature num: 13332, downsampled feature num:4483 effective feature num: 4411 average residual: 0.0272912                   
+[fastlivo_mapping-1] [ LIO ] Update Voxel Map   
+[fastlivo_mapping-1] [INFO] [1794400228.626647972] [laserMapping]: get imu at time: 1794400228.567861                
+[fastlivo_mapping-1] +-------------------------------------------------------------+   
+[fastlivo_mapping-1] |                         LIO Mapping Time                    |   
+[fastlivo_mapping-1] +-------------------------------------------------------------+   
+[fastlivo_mapping-1] | Algorithm Stage               | Time (secs)                 |   
+[fastlivo_mapping-1] +-------------------------------------------------------------+   
+[fastlivo_mapping-1] | DownSample                    | 0.000791                    |   
+[fastlivo_mapping-1] | ICP                           | 0.035281                    |   
+[fastlivo_mapping-1] | updateVoxelMap                | 0.001571                    |   
+[fastlivo_mapping-1] +-------------------------------------------------------------+   
+[fastlivo_mapping-1] | Current Total Time            | 0.040960                    |   
+[fastlivo_mapping-1] | Average Total Time            | 0.037098                    |   
+[fastlivo_mapping-1] +-------------------------------------------------------------+   
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 8       
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 9       
+[fastlivo_mapping-1] [INFO] [1794400228.626945646] [laserMapping]: get imu at time: 1794400228.573601                
+[fastlivo_mapping-1] [INFO] [1794400228.627366205] [laserMapping]: get imu at time: 1794400228.577715                
+[fastlivo_mapping-1] [INFO] [1794400228.627572389] [laserMapping]: get imu at time: 1794400228.583474                
+[fastlivo_mapping-1] [INFO] [1794400228.627837390] [laserMapping]: get imu at time: 1794400228.587553                
+[fastlivo_mapping-1] [INFO] [1794400228.627973267] [laserMapping]: get imu at time: 1794400228.593392                
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 10      
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 11      
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 12      
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 13      
+[fastlivo_mapping-1] [INFO] [1794400228.628166938] [laserMapping]: get imu at time: 1794400228.597723                
+[fastlivo_mapping-1] [INFO] [1794400228.628363489] [laserMapping]: get imu at time: 1794400228.602957                
+[fastlivo_mapping-1] [INFO] [1794400228.628581001] [laserMapping]: get imu at time: 1794400228.608258                
+[fastlivo_mapping-1] [INFO] [1794400228.628710797] [laserMapping]: get imu at time: 1794400228.613838                
+[fastlivo_mapping-1] [INFO] [1794400228.628969558] [laserMapping]: get imu at time: 1794400228.617529                
+[fastlivo_mapping-1] [INFO] [1794400228.629188062] [laserMapping]: get imu at time: 1794400228.623709                
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 14      
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 15      
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 16      
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 17      
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 18      
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 19      
+[fastlivo_mapping-1] [INFO] [1794400228.629348932] [laserMapping]: get imu at time: 1794400228.627609                
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 20      
+[fastlivo_mapping-1] [INFO] [1794400228.633735392] [laserMapping]: get imu at time: 1794400228.633406                
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 21      
+[fastlivo_mapping-1] [INFO] [1794400228.638018328] [laserMapping]: get imu at time: 1794400228.637621                
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 22      
+[fastlivo_mapping-1] [INFO] [1794400228.643866024] [laserMapping]: get imu at time: 1794400228.643457                
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 23      
+[fastlivo_mapping-1] [INFO] [1794400228.648106463] [laserMapping]: get imu at time: 1794400228.647771                
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 24      
+[fastlivo_mapping-1] [INFO] [1794400228.653684710] [laserMapping]: get imu at time: 1794400228.653149                
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 25      
+[fastlivo_mapping-1] [INFO] [1794400228.658071042] [laserMapping]: get imu at time: 1794400228.657490                
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 26      
+[fastlivo_mapping-1] [INFO] [1794400228.665251777] [laserMapping]: get imu at time: 1794400228.664211                
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 27      
+[fastlivo_mapping-1] [INFO] [1794400228.668212427] [laserMapping]: get imu at time: 1794400228.667779                
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 28      
+[fastlivo_mapping-1] [INFO] [1794400228.673600010] [laserMapping]: get imu at time: 1794400228.673368                
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 29      
+[fastlivo_mapping-1] [INFO] [1794400228.676228328] [laserMapping]: Get LiDAR, its header time: 1794400228.546771     
+[fastlivo_mapping-1] [INFO] [1794400228.676413614] [laserMapping]: get point cloud at time: 1794400228.546771        
+[fastlivo_mapping-1] [ Preprocess ] Input point number: 20160                 
+[fastlivo_mapping-1] [ Preprocess ] Output point number: 13516                
+[fastlivo_mapping-1] [ LIO ] Raw feature num: 13516, downsampled feature num:4480 effective feature num: 4407 average residual: 0.0256751                   
+[fastlivo_mapping-1] [ LIO ] Raw feature num: 13516, downsampled feature num:4480 effective feature num: 4408 average residual: 0.02584 
+[fastlivo_mapping-1] [ LIO ] Raw feature num: 13516, downsampled feature num:4480 effective feature num: 4409 average residual: 0.0258814                   
+[fastlivo_mapping-1] [ LIO ] Raw feature num: 13516, downsampled feature num:4480 effective feature num: 4409 average residual: 0.0257983                   
+[fastlivo_mapping-1] [ LIO ] Raw feature num: 13516, downsampled feature num:4480 effective feature num: 4409 average residual: 0.025788                    
+[fastlivo_mapping-1] [ LIO ] Update Voxel Map   
+[fastlivo_mapping-1] [INFO] [1794400228.740818562] [laserMapping]: get imu at time: 1794400228.677761                
+[fastlivo_mapping-1] [INFO] [1794400228.741114508] [laserMapping]: get imu at time: 1794400228.683339                
+[fastlivo_mapping-1] [INFO] [1794400228.741534363] [laserMapping]: get imu at time: 1794400228.687817                
+[fastlivo_mapping-1] [INFO] [1794400228.741744963] [laserMapping]: get imu at time: 1794400228.693409                
+[fastlivo_mapping-1] [INFO] [1794400228.741937802] [laserMapping]: get imu at time: 1794400228.697535                
+[fastlivo_mapping-1] [INFO] [1794400228.742137649] [laserMapping]: get imu at time: 1794400228.703751                
+[fastlivo_mapping-1] [INFO] [1794400228.742341496] [laserMapping]: get imu at time: 1794400228.707588                
+[fastlivo_mapping-1] [INFO] [1794400228.742538719] [laserMapping]: get imu at time: 1794400228.713338                
+[fastlivo_mapping-1] [INFO] [1794400228.742739206] [laserMapping]: get imu at time: 1794400228.717598                
+[fastlivo_mapping-1] [INFO] [1794400228.742940749] [laserMapping]: get imu at time: 1794400228.723874                
+[fastlivo_mapping-1] [INFO] [1794400228.743135252] [laserMapping]: get imu at time: 1794400228.727572                
+[fastlivo_mapping-1] [INFO] [1794400228.743341660] [laserMapping]: get imu at time: 1794400228.733413                
+[fastlivo_mapping-1] [INFO] [1794400228.743537475] [laserMapping]: get imu at time: 1794400228.737664                
+[fastlivo_mapping-1] [INFO] [1794400228.743738602] [laserMapping]: get imu at time: 1794400228.743331                
+[fastlivo_mapping-1] +-------------------------------------------------------------+   
+[fastlivo_mapping-1] |                         LIO Mapping Time                    |   
+[fastlivo_mapping-1] +-------------------------------------------------------------+   
+[fastlivo_mapping-1] | Algorithm Stage               | Time (secs)                 |   
+[fastlivo_mapping-1] +-------------------------------------------------------------+   
+[fastlivo_mapping-1] | DownSample                    | 0.001108                    |   
+[fastlivo_mapping-1] | ICP                           | 0.039721                    |   
+[fastlivo_mapping-1] | updateVoxelMap                | 0.001868                    |   
+[fastlivo_mapping-1] +-------------------------------------------------------------+   
+[fastlivo_mapping-1] | Current Total Time            | 0.044560                    |   
+[fastlivo_mapping-1] | Average Total Time            | 0.037099                    |   
+[fastlivo_mapping-1] +-------------------------------------------------------------+   
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 7       
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 8       
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 9       
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 10      
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 11      
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 12      
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 13      
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 14      
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 15      
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 16      
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 17      
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 18      
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 19      
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 20      
+[fastlivo_mapping-1] [INFO] [1794400228.748176168] [laserMapping]: get imu at time: 1794400228.747699                
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 21      
+[fastlivo_mapping-1] [INFO] [1794400228.753759566] [laserMapping]: get imu at time: 1794400228.753358                
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 22      
+[fastlivo_mapping-1] [INFO] [1794400228.758007973] [laserMapping]: get imu at time: 1794400228.757570                
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 23      
+[fastlivo_mapping-1] [INFO] [1794400228.764413385] [laserMapping]: get imu at time: 1794400228.763842                
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 24      
+[fastlivo_mapping-1] [INFO] [1794400228.768548028] [laserMapping]: get imu at time: 1794400228.767780                
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 25      
+[fastlivo_mapping-1] [INFO] [1794400228.771795920] [laserMapping]: Get LiDAR, its header time: 1794400228.647120     
+[fastlivo_mapping-1] [INFO] [1794400228.771923765] [laserMapping]: get point cloud at time: 1794400228.647120        
+[fastlivo_mapping-1] [ Preprocess ] Input point number: 19968                 
+[fastlivo_mapping-1] [ Preprocess ] Output point number: 13711                
+[fastlivo_mapping-1] [ LIO ] Raw feature num: 13711, downsampled feature num:4476 effective feature num: 4401 average residual: 0.0258621                   
+[fastlivo_mapping-1] [ LIO ] Raw feature num: 13711, downsampled feature num:4476 effective feature num: 4400 average residual: 0.0257545                   
+[fastlivo_mapping-1] [ LIO ] Raw feature num: 13711, downsampled feature num:4476 effective feature num: 4399 average residual: 0.0256798                   
+[fastlivo_mapping-1] [ LIO ] Raw feature num: 13711, downsampled feature num:4476 effective feature num: 4399 average residual: 0.0256394                   
+[fastlivo_mapping-1] [ LIO ] Raw feature num: 13711, downsampled feature num:4476 effective feature num: 4399 average residual: 0.02564 
+[fastlivo_mapping-1] [ LIO ] Update Voxel Map   
+[fastlivo_mapping-1] [INFO] [1794400228.827393098] [laserMapping]: get imu at time: 1794400228.773410                
+[fastlivo_mapping-1] +-------------------------------------------------------------+   
+[fastlivo_mapping-1] |                         LIO Mapping Time                    |   
+[fastlivo_mapping-1] +-------------------------------------------------------------+   
+[fastlivo_mapping-1] | Algorithm Stage               | Time (secs)                 |   
+[fastlivo_mapping-1] +-------------------------------------------------------------+   
+[fastlivo_mapping-1] | DownSample                    | 0.000898                    |   
+[fastlivo_mapping-1] | ICP                           | 0.032523                    |   
+[fastlivo_mapping-1] | updateVoxelMap                | 0.001844                    |   
+[fastlivo_mapping-1] +-------------------------------------------------------------+   
+[fastlivo_mapping-1] | Current Total Time            | 0.037347                    |   
+[fastlivo_mapping-1] | Average Total Time            | 0.037099                    |   
+[fastlivo_mapping-1] +-------------------------------------------------------------+   
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 6       
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 7       
+[fastlivo_mapping-1] [INFO] [1794400228.827680564] [laserMapping]: get imu at time: 1794400228.777764                
+[fastlivo_mapping-1] [INFO] [1794400228.828103299] [laserMapping]: get imu at time: 1794400228.783339                
+[fastlivo_mapping-1] [INFO] [1794400228.828321131] [laserMapping]: get imu at time: 1794400228.787984                
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 8       
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 9       
+[fastlivo_mapping-1] [INFO] [1794400228.828455056] [laserMapping]: get imu at time: 1794400228.793028                
+[fastlivo_mapping-1] [INFO] [1794400228.828711097] [laserMapping]: get imu at time: 1794400228.798311                
+[fastlivo_mapping-1] [INFO] [1794400228.828908096] [laserMapping]: get imu at time: 1794400228.803642                
+[fastlivo_mapping-1] [INFO] [1794400228.829107655] [laserMapping]: get imu at time: 1794400228.807557                
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 10      
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 11      
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 12      
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 13      
+[fastlivo_mapping-1] [INFO] [1794400228.829310830] [laserMapping]: get imu at time: 1794400228.822262                
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 14      
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 15      
+[fastlivo_mapping-1] [INFO] [1794400228.829600121] [laserMapping]: get imu at time: 1794400228.822369                
+[fastlivo_mapping-1] [INFO] [1794400228.829727485] [laserMapping]: get imu at time: 1794400228.825624                
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 16      
+[fastlivo_mapping-1] [INFO] [1794400228.829910916] [laserMapping]: get imu at time: 1794400228.827774                
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 17      
+[fastlivo_mapping-1] [INFO] [1794400228.833780621] [laserMapping]: get imu at time: 1794400228.833374                
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 18      
+[fastlivo_mapping-1] [INFO] [1794400228.842862321] [laserMapping]: get imu at time: 1794400228.837515                
+[fastlivo_mapping-1] [INFO] [1794400228.847719517] [laserMapping]: get imu at time: 1794400228.847253                
+[fastlivo_mapping-1] [INFO] [1794400228.847989959] [laserMapping]: get imu at time: 1794400228.847651                
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 19      
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 20      
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 21      
+[fastlivo_mapping-1] [INFO] [1794400228.853725427] [laserMapping]: get imu at time: 1794400228.853401                
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 22      
+[fastlivo_mapping-1] [INFO] [1794400228.860110614] [laserMapping]: get imu at time: 1794400228.859644                
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 23      
+[fastlivo_mapping-1] [INFO] [1794400228.863757528] [laserMapping]: get imu at time: 1794400228.863417                
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 24      
+[fastlivo_mapping-1] [INFO] [1794400228.868114003] [laserMapping]: get imu at time: 1794400228.867713                
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 25      
+[fastlivo_mapping-1] [INFO] [1794400228.873981988] [laserMapping]: get imu at time: 1794400228.873544                
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 26      
+[fastlivo_mapping-1] [INFO] [1794400228.877997203] [laserMapping]: get imu at time: 1794400228.877574                
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 27      
+[fastlivo_mapping-1] [INFO] [1794400228.884894248] [laserMapping]: get imu at time: 1794400228.883539                
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 28      
+[fastlivo_mapping-1] [INFO] [1794400228.888296385] [laserMapping]: get imu at time: 1794400228.887900                
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 29      
+[fastlivo_mapping-1] [INFO] [1794400228.893742307] [laserMapping]: get imu at time: 1794400228.893367                
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 30      
+[fastlivo_mapping-1] [INFO] [1794400228.895001552] [laserMapping]: Get LiDAR, its header time: 1794400228.746842     
+[fastlivo_mapping-1] [INFO] [1794400228.895083987] [laserMapping]: get point cloud at time: 1794400228.746842        
+[fastlivo_mapping-1] [ Preprocess ] Input point number: 17568                 
+[fastlivo_mapping-1] [ Preprocess ] Output point number: 12105                
+[fastlivo_mapping-1] [ LIO ] Raw feature num: 12105, downsampled feature num:4208 effective feature num: 4135 average residual: 0.0269349                   
+[fastlivo_mapping-1] [ LIO ] Raw feature num: 12105, downsampled feature num:4208 effective feature num: 4135 average residual: 0.0270158                   
+[fastlivo_mapping-1] [ LIO ] Raw feature num: 12105, downsampled feature num:4208 effective feature num: 4134 average residual: 0.0269814                   
+[fastlivo_mapping-1] [ LIO ] Raw feature num: 12105, downsampled feature num:4208 effective feature num: 4134 average residual: 0.0269813                   
+[fastlivo_mapping-1] [ LIO ] Update Voxel Map   
+[fastlivo_mapping-1] [INFO] [1794400228.950851507] [laserMapping]: get imu at time: 1794400228.897505                
+[fastlivo_mapping-1] [INFO] [1794400228.951119420] [laserMapping]: get imu at time: 1794400228.903486                
+[fastlivo_mapping-1] [INFO] [1794400228.951552748] [laserMapping]: get imu at time: 1794400228.907766                
+[fastlivo_mapping-1] +-------------------------------------------------------------+   
+[fastlivo_mapping-1] |                         LIO Mapping Time                    |   
+[fastlivo_mapping-1] +-------------------------------------------------------------+   
+[fastlivo_mapping-1] | Algorithm Stage               | Time (secs)                 |   
+[fastlivo_mapping-1] +-------------------------------------------------------------+   
+[fastlivo_mapping-1] | DownSample                    | 0.000748                    |   
+[fastlivo_mapping-1] | ICP                           | 0.027681                    |   
+[fastlivo_mapping-1] | updateVoxelMap                | 0.001564                    |   
+[fastlivo_mapping-1] +-------------------------------------------------------------+   
+[fastlivo_mapping-1] | Current Total Time            | 0.034724                    |   
+[fastlivo_mapping-1] | Average Total Time            | 0.037098                    |   
+[fastlivo_mapping-1] +-------------------------------------------------------------+   
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 14      
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 15      
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 16      
+[fastlivo_mapping-1] [INFO] [1794400228.951762707] [laserMapping]: get imu at time: 1794400228.913559                
+[fastlivo_mapping-1] [INFO] [1794400228.951952730] [laserMapping]: get imu at time: 1794400228.917405                
+[fastlivo_mapping-1] [INFO] [1794400228.952152321] [laserMapping]: get imu at time: 1794400228.923389                
+[fastlivo_mapping-1] [INFO] [1794400228.952352232] [laserMapping]: get imu at time: 1794400228.927731                
+[fastlivo_mapping-1] [INFO] [1794400228.952549839] [laserMapping]: get imu at time: 1794400228.933423                
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 17      
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 18      
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 19      
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 20      
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 21      
+[fastlivo_mapping-1] [INFO] [1794400228.952750422] [laserMapping]: get imu at time: 1794400228.937797                
+[fastlivo_mapping-1] [INFO] [1794400228.952952061] [laserMapping]: get imu at time: 1794400228.943405                
+[fastlivo_mapping-1] [INFO] [1794400228.953150916] [laserMapping]: get imu at time: 1794400228.947927                
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 22      
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 23      
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 24      
+[fastlivo_mapping-1] [INFO] [1794400228.953807708] [laserMapping]: get imu at time: 1794400228.953460                
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 25      
+[fastlivo_mapping-1] [INFO] [1794400228.957969776] [laserMapping]: get imu at time: 1794400228.957568                
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 26      
+[fastlivo_mapping-1] [INFO] [1794400228.964096554] [laserMapping]: get imu at time: 1794400228.963468                
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 27      
+[fastlivo_mapping-1] [INFO] [1794400228.972520470] [laserMapping]: get imu at time: 1794400228.967673                
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 28      
+[fastlivo_mapping-1] [INFO] [1794400228.975289496] [laserMapping]: get imu at time: 1794400228.973576                
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 29      
+[fastlivo_mapping-1] [INFO] [1794400228.977925142] [laserMapping]: get imu at time: 1794400228.977605                
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 30      
+[fastlivo_mapping-1] [INFO] [1794400228.984951120] [laserMapping]: get imu at time: 1794400228.983409                
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 31      
+[fastlivo_mapping-1] [INFO] [1794400228.990503893] [laserMapping]: get imu at time: 1794400228.987601                
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 32      
+[fastlivo_mapping-1] [INFO] [1794400228.992247219] [laserMapping]: Get LiDAR, its header time: 1794400228.836629     
+[fastlivo_mapping-1] [INFO] [1794400228.992353943] [laserMapping]: get point cloud at time: 1794400228.836629        
+[fastlivo_mapping-1] [ Preprocess ] Input point number: 22368                 
+[fastlivo_mapping-1] [ Preprocess ] Output point number: 14976                
+[fastlivo_mapping-1] [ LIO ] Raw feature num: 14976, downsampled feature num:4534 effective feature num: 4441 average residual: 0.0249632                   
+[fastlivo_mapping-1] [ LIO ] Raw feature num: 14976, downsampled feature num:4534 effective feature num: 4442 average residual: 0.0249862                   
+[fastlivo_mapping-1] [ LIO ] Raw feature num: 14976, downsampled feature num:4534 effective feature num: 4442 average residual: 0.0250105                   
+[fastlivo_mapping-1] [ LIO ] Raw feature num: 14976, downsampled feature num:4534 effective feature num: 4442 average residual: 0.0250098                   
+[fastlivo_mapping-1] [ LIO ] Update Voxel Map   
+[fastlivo_mapping-1] [INFO] [1794400229.151443315] [laserMapping]: Get LiDAR, its header time: 1794400228.947854     
+[fastlivo_mapping-1] [INFO] [1794400229.151611993] [laserMapping]: get point cloud at time: 1794400228.947854        
+[fastlivo_mapping-1] [INFO] [1794400229.152376628] [laserMapping]: get imu at time: 1794400228.993271                
+[fastlivo_mapping-1] +-------------------------------------------------------------+   
+[fastlivo_mapping-1] |                         LIO Mapping Time                    |   
+[fastlivo_mapping-1] +-------------------------------------------------------------+   
+[fastlivo_mapping-1] | Algorithm Stage               | Time (secs)                 |   
+[fastlivo_mapping-1] +-------------------------------------------------------------+   
+[fastlivo_mapping-1] | DownSample                    | 0.003149                    |   
+[fastlivo_mapping-1] | ICP                           | 0.040819                    |   
+[fastlivo_mapping-1] | updateVoxelMap                | 0.001550                    |   
+[fastlivo_mapping-1] +-------------------------------------------------------------+   
+[fastlivo_mapping-1] | Current Total Time            | 0.134217                    |   
+[fastlivo_mapping-1] | Average Total Time            | 0.037107                    |   
+[fastlivo_mapping-1] +-------------------------------------------------------------+   
+[fastlivo_mapping-1] [ Preprocess ] Input point number: 20064                 
+[fastlivo_mapping-1] [ Preprocess ] Output point number: 13774                
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 10      
+[fastlivo_mapping-1] [INFO] [1794400229.152816516] [laserMapping]: get imu at time: 1794400228.997585                
+[fastlivo_mapping-1] [INFO] [1794400229.153225619] [laserMapping]: get imu at time: 1794400229.003478                
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 11      
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 12      
+[fastlivo_mapping-1] [INFO] [1794400229.153439450] [laserMapping]: get imu at time: 1794400229.007662                
+[fastlivo_mapping-1] [INFO] [1794400229.153588192] [laserMapping]: get imu at time: 1794400229.013454                
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 13      
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 14      
+[fastlivo_mapping-1] [INFO] [1794400229.153717988] [laserMapping]: get imu at time: 1794400229.017645                
+[fastlivo_mapping-1] [INFO] [1794400229.154061168] [laserMapping]: get imu at time: 1794400229.023373                
+[fastlivo_mapping-1] [INFO] [1794400229.154207062] [laserMapping]: get imu at time: 1794400229.027554                
+[fastlivo_mapping-1] [INFO] [1794400229.154332698] [laserMapping]: get imu at time: 1794400229.033918                
+[fastlivo_mapping-1] [INFO] [1794400229.154556354] [laserMapping]: get imu at time: 1794400229.037885                
+[fastlivo_mapping-1] [INFO] [1794400229.155576390] [laserMapping]: get imu at time: 1794400229.043298                
+[fastlivo_mapping-1] [INFO] [1794400229.155820271] [laserMapping]: get imu at time: 1794400229.047728                
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 15      
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 16      
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 17      
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 18      
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 19      
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 20      
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 21      
+[fastlivo_mapping-1] [ LIO ] Raw feature num: 13774, downsampled feature num:4523 effective feature num: 4432 average residual: 0.025962                    
+[fastlivo_mapping-1] [ LIO ] Raw feature num: 13774, downsampled feature num:4523 effective feature num: 4431 average residual: 0.0259926                   
+[fastlivo_mapping-1] [ LIO ] Raw feature num: 13774, downsampled feature num:4523 effective feature num: 4431 average residual: 0.0259675                   
+[fastlivo_mapping-1] [ LIO ] Raw feature num: 13774, downsampled feature num:4523 effective feature num: 4431 average residual: 0.0259704                   
+[fastlivo_mapping-1] [ LIO ] Update Voxel Map   
+[fastlivo_mapping-1] [INFO] [1794400229.212847868] [laserMapping]: Get LiDAR, its header time: 1794400229.047273     
+[fastlivo_mapping-1] [INFO] [1794400229.212965088] [laserMapping]: get point cloud at time: 1794400229.047273        
+[fastlivo_mapping-1] [INFO] [1794400229.213665529] [laserMapping]: get imu at time: 1794400229.053384                
+[fastlivo_mapping-1] +-------------------------------------------------------------+   
+[fastlivo_mapping-1] |                         LIO Mapping Time                    |   
+[fastlivo_mapping-1] +-------------------------------------------------------------+   
+[fastlivo_mapping-1] | Algorithm Stage               | Time (secs)                 |   
+[fastlivo_mapping-1] +-------------------------------------------------------------+   
+[fastlivo_mapping-1] | DownSample                    | 0.000869                    |   
+[fastlivo_mapping-1] | ICP                           | 0.028892                    |   
+[fastlivo_mapping-1] | updateVoxelMap                | 0.002021                    |   
+[fastlivo_mapping-1] +-------------------------------------------------------------+   
+[fastlivo_mapping-1] | Current Total Time            | 0.034587                    |   
+[fastlivo_mapping-1] | Average Total Time            | 0.037107                    |   
+[fastlivo_mapping-1] +-------------------------------------------------------------+   
+[fastlivo_mapping-1] [ Preprocess ] Input point number: 19584                 
+[fastlivo_mapping-1] [ Preprocess ] Output point number: 13317                
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 2       
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 3       
+[fastlivo_mapping-1] [INFO] [1794400229.214031334] [laserMapping]: get imu at time: 1794400229.057609                
+[fastlivo_mapping-1] [INFO] [1794400229.214406675] [laserMapping]: get imu at time: 1794400229.063372                
+[fastlivo_mapping-1] [INFO] [1794400229.214539512] [laserMapping]: get imu at time: 1794400229.067794                
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 4       
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 5       
+[fastlivo_mapping-1] [INFO] [1794400229.215093260] [laserMapping]: get imu at time: 1794400229.073184                
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 6       
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 7       
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 8       
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 9       
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 10      
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 11      
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 12      
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 13      
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 14      
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 15      
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 16      
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 17      
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 18      
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 19      
+[fastlivo_mapping-1] [INFO] [1794400229.215634943] [laserMapping]: get imu at time: 1794400229.077575                
+[fastlivo_mapping-1] [INFO] [1794400229.215774820] [laserMapping]: get imu at time: 1794400229.083374                
+[fastlivo_mapping-1] [INFO] [1794400229.215895688] [laserMapping]: get imu at time: 1794400229.087743                
+[fastlivo_mapping-1] [INFO] [1794400229.216135409] [laserMapping]: get imu at time: 1794400229.093127                
+[fastlivo_mapping-1] [INFO] [1794400229.216544959] [laserMapping]: get imu at time: 1794400229.097641                
+[fastlivo_mapping-1] [INFO] [1794400229.216691237] [laserMapping]: get imu at time: 1794400229.103751                
+[fastlivo_mapping-1] [INFO] [1794400229.217264345] [laserMapping]: get imu at time: 1794400229.107793                
+[fastlivo_mapping-1] [INFO] [1794400229.217445215] [laserMapping]: get imu at time: 1794400229.113170                
+[fastlivo_mapping-1] [INFO] [1794400229.217761771] [laserMapping]: get imu at time: 1794400229.118081                
+[fastlivo_mapping-1] [INFO] [1794400229.218160857] [laserMapping]: get imu at time: 1794400229.123696                
+[fastlivo_mapping-1] [INFO] [1794400229.218412290] [laserMapping]: get imu at time: 1794400229.127419                
+[fastlivo_mapping-1] [INFO] [1794400229.218866290] [laserMapping]: get imu at time: 1794400229.133474                
+[fastlivo_mapping-1] [INFO] [1794400229.219497448] [laserMapping]: get imu at time: 1794400229.137448                
+[fastlivo_mapping-1] [INFO] [1794400229.219653070] [laserMapping]: get imu at time: 1794400229.143356                
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 20      
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 21      
+[fastlivo_mapping-1] [INFO] [1794400229.219779794] [laserMapping]: get imu at time: 1794400229.147576                
+[fastlivo_mapping-1] [ LIO ] Raw feature num: 13317, downsampled feature num:4452 effective feature num: 4369 average residual: 0.0268873                   
+[fastlivo_mapping-1] [ LIO ] Raw feature num: 13317, downsampled feature num:4452 effective feature num: 4368 average residual: 0.026717                    
+[fastlivo_mapping-1] [ LIO ] Raw feature num: 13317, downsampled feature num:4452 effective feature num: 4367 average residual: 0.0267084                   
+[fastlivo_mapping-1] [ LIO ] Raw feature num: 13317, downsampled feature num:4452 effective feature num: 4367 average residual: 0.0267093                   
+[fastlivo_mapping-1] [ LIO ] Update Voxel Map   
+[fastlivo_mapping-1] [INFO] [1794400229.271170519] [laserMapping]: get imu at time: 1794400229.153645                
+[fastlivo_mapping-1] +-------------------------------------------------------------+   
+[fastlivo_mapping-1] |                         LIO Mapping Time                    |   
+[fastlivo_mapping-1] +-------------------------------------------------------------+   
+[fastlivo_mapping-1] | Algorithm Stage               | Time (secs)                 |   
+[fastlivo_mapping-1] +-------------------------------------------------------------+   
+[fastlivo_mapping-1] | DownSample                    | 0.000953                    |   
+[fastlivo_mapping-1] | ICP                           | 0.025442                    |   
+[fastlivo_mapping-1] | updateVoxelMap                | 0.002003                    |   
+[fastlivo_mapping-1] +-------------------------------------------------------------+   
+[fastlivo_mapping-1] | Current Total Time            | 0.031430                    |   
+[fastlivo_mapping-1] | Average Total Time            | 0.037107                    |   
+[fastlivo_mapping-1] +-------------------------------------------------------------+   
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 2       
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 3       
+[fastlivo_mapping-1] [INFO] [1794400229.271447617] [laserMapping]: get imu at time: 1794400229.157934                
+[fastlivo_mapping-1] [INFO] [1794400229.271862127] [laserMapping]: get imu at time: 1794400229.164470                
+[fastlivo_mapping-1] [INFO] [1794400229.272080215] [laserMapping]: get imu at time: 1794400229.167872                
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 4       
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 5       
+[fastlivo_mapping-1] [INFO] [1794400229.272278910] [laserMapping]: get imu at time: 1794400229.173889                
+[fastlivo_mapping-1] [INFO] [1794400229.272476805] [laserMapping]: get imu at time: 1794400229.177654                
+[fastlivo_mapping-1] [INFO] [1794400229.272675180] [laserMapping]: get imu at time: 1794400229.183363                
+[fastlivo_mapping-1] [INFO] [1794400229.272874067] [laserMapping]: get imu at time: 1794400229.187855                
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 6       
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 7       
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 8       
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 9       
+[fastlivo_mapping-1] [INFO] [1794400229.273074939] [laserMapping]: get imu at time: 1794400229.193419                
+[fastlivo_mapping-1] [INFO] [1794400229.273272962] [laserMapping]: get imu at time: 1794400229.198087                
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 10      
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 11      
+[fastlivo_mapping-1] [INFO] [1794400229.273424487] [laserMapping]: get imu at time: 1794400229.203375                
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 12      
+[fastlivo_mapping-1] [INFO] [1794400229.273677552] [laserMapping]: get imu at time: 1794400229.207674                
+[fastlivo_mapping-1] [INFO] [1794400229.273877751] [laserMapping]: get imu at time: 1794400229.213491                
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 13      
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 14      
+[fastlivo_mapping-1] [INFO] [1794400229.274075262] [laserMapping]: get imu at time: 1794400229.217955                
+[fastlivo_mapping-1] [INFO] [1794400229.274274245] [laserMapping]: get imu at time: 1794400229.223771                
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 15      
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 16      
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 17      
+[fastlivo_mapping-1] [INFO] [1794400229.274472460] [laserMapping]: get imu at time: 1794400229.227634                
+[fastlivo_mapping-1] [INFO] [1794400229.274677236] [laserMapping]: get imu at time: 1794400229.233422                
+[fastlivo_mapping-1] [INFO] [1794400229.274875963] [laserMapping]: get imu at time: 1794400229.237662                
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 18      
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 19      
+[fastlivo_mapping-1] [INFO] [1794400229.275076706] [laserMapping]: get imu at time: 1794400229.243490                
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 20      
+[fastlivo_mapping-1] [INFO] [1794400229.275283625] [laserMapping]: get imu at time: 1794400229.252409                
+[fastlivo_mapping-1] [INFO] [1794400229.275429006] [laserMapping]: get imu at time: 1794400229.253950                
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 21      
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 22      
+[fastlivo_mapping-1] [INFO] [1794400229.277722784] [laserMapping]: Get LiDAR, its header time: 1794400229.147211     
+[fastlivo_mapping-1] [INFO] [1794400229.277978953] [laserMapping]: get point cloud at time: 1794400229.147211        
+[fastlivo_mapping-1] [INFO] [1794400229.278701859] [laserMapping]: get imu at time: 1794400229.258296                
+[fastlivo_mapping-1] [ Preprocess ] Input point number: 20256                 
+[fastlivo_mapping-1] [ Preprocess ] Output point number: 13659                
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 23      
+[fastlivo_mapping-1] [ LIO ] Raw feature num: 13659, downsampled feature num:4481 effective feature num: 4397 average residual: 0.0268462                   
+[fastlivo_mapping-1] [ LIO ] Raw feature num: 13659, downsampled feature num:4481 effective feature num: 4400 average residual: 0.0269551                   
+[fastlivo_mapping-1] [ LIO ] Raw feature num: 13659, downsampled feature num:4481 effective feature num: 4400 average residual: 0.0269732                   
+[fastlivo_mapping-1] [ LIO ] Raw feature num: 13659, downsampled feature num:4481 effective feature num: 4400 average residual: 0.0269585                   
+[fastlivo_mapping-1] [ LIO ] Raw feature num: 13659, downsampled feature num:4481 effective feature num: 4400 average residual: 0.0269542                   
+[fastlivo_mapping-1] [ LIO ] Update Voxel Map   
+[fastlivo_mapping-1] [INFO] [1794400229.345121118] [laserMapping]: get imu at time: 1794400229.263361                
+[fastlivo_mapping-1] +-------------------------------------------------------------+   
+[fastlivo_mapping-1] |                         LIO Mapping Time                    |   
+[fastlivo_mapping-1] +-------------------------------------------------------------+   
+[fastlivo_mapping-1] | Algorithm Stage               | Time (secs)                 |   
+[fastlivo_mapping-1] +-------------------------------------------------------------+   
+[fastlivo_mapping-1] | DownSample                    | 0.001352                    |   
+[fastlivo_mapping-1] | ICP                           | 0.035339                    |   
+[fastlivo_mapping-1] | updateVoxelMap                | 0.001571                    |   
+[fastlivo_mapping-1] +-------------------------------------------------------------+   
+[fastlivo_mapping-1] | Current Total Time            | 0.043393                    |   
+[fastlivo_mapping-1] | Average Total Time            | 0.037107                    |   
+[fastlivo_mapping-1] +-------------------------------------------------------------+   
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 4       
+[fastlivo_mapping-1] [INFO] [1794400229.345530508] [laserMapping]: get imu at time: 1794400229.267702                
+[fastlivo_mapping-1] [INFO] [1794400229.345988381] [laserMapping]: get imu at time: 1794400229.274344                
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 5       
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 6       
+[fastlivo_mapping-1] [INFO] [1794400229.346157795] [laserMapping]: get imu at time: 1794400229.278650                
+[fastlivo_mapping-1] [INFO] [1794400229.346296456] [laserMapping]: get imu at time: 1794400229.283185                
+[fastlivo_mapping-1] [INFO] [1794400229.346560017] [laserMapping]: get imu at time: 1794400229.287449                
+[fastlivo_mapping-1] [INFO] [1794400229.346702070] [laserMapping]: get imu at time: 1794400229.293353                
+[fastlivo_mapping-1] [INFO] [1794400229.346944351] [laserMapping]: get imu at time: 1794400229.300250                
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 7       
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 8       
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 9       
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 10      
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 11      
+[fastlivo_mapping-1] [INFO] [1794400229.347140614] [laserMapping]: get imu at time: 1794400229.303879                
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 12      
+[fastlivo_mapping-1] [INFO] [1794400229.347401775] [laserMapping]: get imu at time: 1794400229.307529                
+[fastlivo_mapping-1] [INFO] [1794400229.347541172] [laserMapping]: get imu at time: 1794400229.313989                
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 13      
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 14      
+[fastlivo_mapping-1] [INFO] [1794400229.347748315] [laserMapping]: get imu at time: 1794400229.321148                
+[fastlivo_mapping-1] [INFO] [1794400229.347914753] [laserMapping]: get imu at time: 1794400229.323259                
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 15      
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 16      
+[fastlivo_mapping-1] [INFO] [1794400229.348156906] [laserMapping]: get imu at time: 1794400229.327523                
+[fastlivo_mapping-1] [INFO] [1794400229.348293679] [laserMapping]: get imu at time: 1794400229.333404                
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 17      
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 18      
+[fastlivo_mapping-1] [INFO] [1794400229.348546808] [laserMapping]: get imu at time: 1794400229.337822                
+[fastlivo_mapping-1] [INFO] [1794400229.348743135] [laserMapping]: get imu at time: 1794400229.343769                
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 19      
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 20      
+[fastlivo_mapping-1] [INFO] [1794400229.350948877] [laserMapping]: get imu at time: 1794400229.350589                
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 21      
+[fastlivo_mapping-1] [INFO] [1794400229.354143327] [laserMapping]: get imu at time: 1794400229.353755                
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 22      
+[fastlivo_mapping-1] [INFO] [1794400229.357952998] [laserMapping]: get imu at time: 1794400229.357675                
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 23      
+[fastlivo_mapping-1] [INFO] [1794400229.364176932] [laserMapping]: get imu at time: 1794400229.363423                
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 24      
+[fastlivo_mapping-1] [INFO] [1794400229.369745162] [laserMapping]: get imu at time: 1794400229.368167                
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 25      
+[fastlivo_mapping-1] [INFO] [1794400229.374390511] [laserMapping]: Get LiDAR, its header time: 1794400229.252233     
+[fastlivo_mapping-1] [INFO] [1794400229.374557781] [laserMapping]: get point cloud at time: 1794400229.252233        
+[fastlivo_mapping-1] [ Preprocess ] Input point number: 19680                 
+[fastlivo_mapping-1] [ Preprocess ] Output point number: 13372                
+[fastlivo_mapping-1] [ LIO ] Raw feature num: 13372, downsampled feature num:4405 effective feature num: 4316 average residual: 0.0267764                   
+[fastlivo_mapping-1] [ LIO ] Raw feature num: 13372, downsampled feature num:4405 effective feature num: 4317 average residual: 0.0266349                   
+[fastlivo_mapping-1] [ LIO ] Raw feature num: 13372, downsampled feature num:4405 effective feature num: 4317 average residual: 0.0265785                   
+[fastlivo_mapping-1] [ LIO ] Raw feature num: 13372, downsampled feature num:4405 effective feature num: 4317 average residual: 0.0265597                   
+[fastlivo_mapping-1] [ LIO ] Raw feature num: 13372, downsampled feature num:4405 effective feature num: 4316 average residual: 0.0265667                   
+[fastlivo_mapping-1] [ LIO ] Update Voxel Map   
+[fastlivo_mapping-1] [INFO] [1794400229.468825103] [laserMapping]: get imu at time: 1794400229.373347                
+[fastlivo_mapping-1] [INFO] [1794400229.469108889] [laserMapping]: get imu at time: 1794400229.377627                
+[fastlivo_mapping-1] +-------------------------------------------------------------+   
+[fastlivo_mapping-1] |                         LIO Mapping Time                    |   
+[fastlivo_mapping-1] +-------------------------------------------------------------+   
+[fastlivo_mapping-1] | Algorithm Stage               | Time (secs)                 |   
+[fastlivo_mapping-1] +-------------------------------------------------------------+   
+[fastlivo_mapping-1] | DownSample                    | 0.001817                    |   
+[fastlivo_mapping-1] | ICP                           | 0.029907                    |   
+[fastlivo_mapping-1] | updateVoxelMap                | 0.004913                    |   
+[fastlivo_mapping-1] +-------------------------------------------------------------+   
+[fastlivo_mapping-1] | Current Total Time            | 0.038355                    |   
+[fastlivo_mapping-1] | Average Total Time            | 0.037107                    |   
+[fastlivo_mapping-1] +-------------------------------------------------------------+   
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 9       
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 10      
+[fastlivo_mapping-1] [INFO] [1794400229.469535144] [laserMapping]: get imu at time: 1794400229.383353                
+[fastlivo_mapping-1] [INFO] [1794400229.469681773] [laserMapping]: get imu at time: 1794400229.387518                
+[fastlivo_mapping-1] [INFO] [1794400229.469944823] [laserMapping]: get imu at time: 1794400229.393200                
+[fastlivo_mapping-1] [INFO] [1794400229.470080187] [laserMapping]: get imu at time: 1794400229.397945                
+[fastlivo_mapping-1] [INFO] [1794400229.470341797] [laserMapping]: get imu at time: 1794400229.403365                
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 11      
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 12      
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 13      
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 14      
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 15      
+[fastlivo_mapping-1] [INFO] [1794400229.470543500] [laserMapping]: get imu at time: 1794400229.410056                
+[fastlivo_mapping-1] [INFO] [1794400229.470676945] [laserMapping]: get imu at time: 1794400229.413160                
+[fastlivo_mapping-1] [INFO] [1794400229.470941530] [laserMapping]: get imu at time: 1794400229.417911                
+[fastlivo_mapping-1] [INFO] [1794400229.471071871] [laserMapping]: get imu at time: 1794400229.423386                
+[fastlivo_mapping-1] [INFO] [1794400229.471338344] [laserMapping]: get imu at time: 1794400229.427921                
+[fastlivo_mapping-1] [INFO] [1794400229.471544623] [laserMapping]: get imu at time: 1794400229.433374                
+[fastlivo_mapping-1] [INFO] [1794400229.471672212] [laserMapping]: get imu at time: 1794400229.437776                
+[fastlivo_mapping-1] [INFO] [1794400229.471941950] [laserMapping]: get imu at time: 1794400229.443981                
+[fastlivo_mapping-1] [INFO] [1794400229.472075458] [laserMapping]: get imu at time: 1794400229.447714                
+[fastlivo_mapping-1] [INFO] [1794400229.472341932] [laserMapping]: get imu at time: 1794400229.453408                
+[fastlivo_mapping-1] [INFO] [1794400229.472469808] [laserMapping]: get imu at time: 1794400229.460138                
+[fastlivo_mapping-1] [INFO] [1794400229.472741242] [laserMapping]: get imu at time: 1794400229.463402                
+[fastlivo_mapping-1] [INFO] [1794400229.472871999] [laserMapping]: get imu at time: 1794400229.467751                
+[fastlivo_mapping-1] [INFO] [1794400229.473941157] [laserMapping]: get imu at time: 1794400229.473401                
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 16      
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 17      
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 18      
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 19      
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 20      
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 21      
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 22      
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 23      
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 24      
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 25      
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 26      
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 27      
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 28      
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 29      
+[fastlivo_mapping-1] [INFO] [1794400229.482655739] [laserMapping]: get imu at time: 1794400229.482148                
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 30      
+[fastlivo_mapping-1] [INFO] [1794400229.484900779] [laserMapping]: get imu at time: 1794400229.483624                
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 31      
+[fastlivo_mapping-1] [INFO] [1794400229.488932922] [laserMapping]: Get LiDAR, its header time: 1794400229.346664     
+[fastlivo_mapping-1] [INFO] [1794400229.489548880] [laserMapping]: get point cloud at time: 1794400229.346664        
+[fastlivo_mapping-1] [ Preprocess ] Input point number: 20448                 
+[fastlivo_mapping-1] [ Preprocess ] Output point number: 13772                
+[fastlivo_mapping-1] [ LIO ] Raw feature num: 13772, downsampled feature num:4491 effective feature num: 4410 average residual: 0.0261084                   
+[fastlivo_mapping-1] [ LIO ] Raw feature num: 13772, downsampled feature num:4491 effective feature num: 4412 average residual: 0.0259671                   
+[fastlivo_mapping-1] [ LIO ] Raw feature num: 13772, downsampled feature num:4491 effective feature num: 4412 average residual: 0.025964                    
+[fastlivo_mapping-1] [ LIO ] Raw feature num: 13772, downsampled feature num:4491 effective feature num: 4412 average residual: 0.0259633                   
+[fastlivo_mapping-1] [ LIO ] Update Voxel Map   
+[fastlivo_mapping-1] [INFO] [1794400229.552011326] [laserMapping]: get imu at time: 1794400229.488442                
+[fastlivo_mapping-1] +-------------------------------------------------------------+   
+[fastlivo_mapping-1] |                         LIO Mapping Time                    |   
+[fastlivo_mapping-1] +-------------------------------------------------------------+   
+[fastlivo_mapping-1] | Algorithm Stage               | Time (secs)                 |   
+[fastlivo_mapping-1] +-------------------------------------------------------------+   
+[fastlivo_mapping-1] | DownSample                    | 0.000840                    |   
+[fastlivo_mapping-1] | ICP                           | 0.030352                    |   
+[fastlivo_mapping-1] | updateVoxelMap                | 0.003188                    |   
+[fastlivo_mapping-1] +-------------------------------------------------------------+   
+[fastlivo_mapping-1] | Current Total Time            | 0.040024                    |   
+[fastlivo_mapping-1] | Average Total Time            | 0.037108                    |   
+[fastlivo_mapping-1] +-------------------------------------------------------------+   
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 12      
+[fastlivo_mapping-1] [INFO] [1794400229.553096133] [laserMapping]: get imu at time: 1794400229.493698                
+[fastlivo_mapping-1] [INFO] [1794400229.553627128] [laserMapping]: get imu at time: 1794400229.497704                
+[fastlivo_mapping-1] [INFO] [1794400229.554081864] [laserMapping]: get imu at time: 1794400229.503460                
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 13      
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 14      
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 15      
+[fastlivo_mapping-1] [INFO] [1794400229.557175062] [laserMapping]: get imu at time: 1794400229.507772                
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 16      
+[fastlivo_mapping-1] [INFO] [1794400229.557451456] [laserMapping]: get imu at time: 1794400229.513714                
+[fastlivo_mapping-1] [INFO] [1794400229.557873167] [laserMapping]: get imu at time: 1794400229.517729                
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 17      
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 18      
+[fastlivo_mapping-1] [INFO] [1794400229.559183901] [laserMapping]: get imu at time: 1794400229.523491                
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 19      
+[fastlivo_mapping-1] [INFO] [1794400229.560266276] [laserMapping]: get imu at time: 1794400229.529509                
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 20      
+[fastlivo_mapping-1] [INFO] [1794400229.561559794] [laserMapping]: get imu at time: 1794400229.534195                
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 21      
+[fastlivo_mapping-1] [INFO] [1794400229.562643160] [laserMapping]: get imu at time: 1794400229.537723                
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 22      
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 23      
+[fastlivo_mapping-1] [INFO] [1794400229.563578298] [laserMapping]: get imu at time: 1794400229.543417                
+[fastlivo_mapping-1] [INFO] [1794400229.564064075] [laserMapping]: get imu at time: 1794400229.547763                
+[fastlivo_mapping-1] [INFO] [1794400229.564277907] [laserMapping]: get imu at time: 1794400229.554372                
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 24      
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 25      
+[fastlivo_mapping-1] [INFO] [1794400229.564436472] [laserMapping]: get imu at time: 1794400229.557426                
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 26      
+[fastlivo_mapping-1] [INFO] [1794400229.570430190] [laserMapping]: Get LiDAR, its header time: 1794400229.447513     
+[fastlivo_mapping-1] [INFO] [1794400229.570621108] [laserMapping]: get point cloud at time: 1794400229.447513        
+[fastlivo_mapping-1] [INFO] [1794400229.572714623] [laserMapping]: get imu at time: 1794400229.566839                
+[fastlivo_mapping-1] [ Preprocess ] Input point number: 19968                 
+[fastlivo_mapping-1] [ Preprocess ] Output point number: 13464                
+[fastlivo_mapping-1] got imu: 1.7944e+09 imu size 27      
+[fastlivo_mapping-1] [ LIO ] Raw feature num: 13464, downsampled feature num:4512 effective feature num: 4435 average residual: 0.0269113                   
+

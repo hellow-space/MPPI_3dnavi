@@ -1,0 +1,45 @@
+{
+  "/livox/imu": {
+    "count": 3205,
+    "receiving_hz": 200.2566156523958,
+    "header_age_s": {
+      "min": 0.000310124,
+      "p50": 0.0009901180000000001,
+      "p95": 0.006292698199999999,
+      "max": 0.026407006
+    }
+  },
+  "/livox/lidar": {
+    "count": 160,
+    "receiving_hz": 10.013510410858467,
+    "header_age_s": {
+      "min": 0.120125067,
+      "p50": 0.1317714195,
+      "p95": 0.1556127384,
+      "max": 0.213557236
+    }
+  },
+  "/aft_mapped_to_init": {
+    "count": 163,
+    "receiving_hz": 10.175487709710795,
+    "header_age_s": {
+      "min": 0.002476447,
+      "p50": 0.0071529490000000005,
+      "p95": 0.10388345080000001,
+      "max": 0.127939774
+    }
+  },
+  "lidar_scan": {
+    "points_p50": 19968.0,
+    "span_s_p50": 0.099846931,
+    "end_age_s": {
+      "min": 0.02044646,
+      "p50": 0.0318997825,
+      "p95": 0.0555535132,
+      "max": 0.114660833
+    },
+    "header_minus_timebase_abs_s_max": 0.0
+  },
+  "decode_errors": [],
+  "clock": "Host system wall clock; for live sensors, not unsynchronized historical playback"
+}

@@ -1,0 +1,20 @@
+[
+  {
+    "original": "/home/nvidia/wsnew/ws_livox/src/FAST-LIVO2-master/Log/mat_out.txt",
+    "snapshot": "imu_source_snapshot/mat_out.txt",
+    "sha256": "95c875c3028da97c5b34d6fa735610e22cad02dc7785e213a96f5d6cb8b43620",
+    "bytes": 1188231
+  },
+  {
+    "original": "/home/nvidia/wsnew/ws_livox/src/FAST-LIVO2-master/Log/imu.txt",
+    "snapshot": "imu_source_snapshot/imu.txt",
+    "sha256": "b5c1dcc41d1a9317d79847b7bfa995e26132438c16a5f7f7339630d7a95235f9",
+    "bytes": 9132277
+  },
+  {
+    "original": "/home/nvidia/.ros/log/fastlivo_mapping_46350_1794314945517.log",
+    "snapshot": "imu_source_snapshot/fastlivo_mapping_46350_1794314945517.log",
+    "sha256": "f70a72c3c9630d0fd23ab576e303d7248b8e5f4e59829f3de6aad01e7d67874b",
+    "bytes": 23646630
+  }
+]

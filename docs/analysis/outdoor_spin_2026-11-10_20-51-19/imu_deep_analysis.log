@@ -1,0 +1,266 @@
+{
+  "matched_odom_count": 1935,
+  "unique_consecutive_state_rows": [
+    1125,
+    3059
+  ],
+  "position_match_residual_m": {
+    "min": 1.4467521114554524e-10,
+    "p50": 5.548452095529954e-09,
+    "p95": 3.9483880817626494e-06,
+    "max": 7.5780919500842266e-06
+  },
+  "relative_time_origin_raw_imu_match_residual_s": {
+    "min": 0.0,
+    "p50": 2.1457672119140625e-06,
+    "p95": 5.0067901611328125e-06,
+    "max": 5.245208740234375e-06
+  },
+  "processed_scan_age_s": {
+    "min": 22.47410821914673,
+    "p50": 44.68227458000183,
+    "p95": 80.84998033046722,
+    "max": 85.3274827003479
+  },
+  "processed_scan_age_first_last_s": [
+    22.4866726398468,
+    85.3274827003479
+  ],
+  "processed_scan_source_advance_s": 193.40900015830994,
+  "odom_header_advance_s": 256.24981021881104,
+  "callback_long_gap_count": 1935,
+  "callback_long_gap_s": {
+    "min": 0.07076048851013184,
+    "p50": 0.12332916259765625,
+    "p95": 0.16581957340240477,
+    "max": 0.20907378196716309
+  },
+  "fraction_of_imu_callback_window_inside_long_gaps": 0.9444963930626623,
+  "fraction_odom_publications_inside_long_callback_gaps": 1.0,
+  "previous_imu_callback_to_odom_publication_s": {
+    "min": 0.051714420318603516,
+    "p50": 0.09545469284057617,
+    "p95": 0.12000801563262939,
+    "max": 0.14174604415893555
+  },
+  "odom_publication_to_next_imu_callback_s": {
+    "min": 0.016814231872558594,
+    "p50": 0.02638840675354004,
+    "p95": 0.04384434223175045,
+    "max": 0.1411879062652588
+  },
+  "raw_imu_source_intervals_s": {
+    "min": 2.288818359375e-05,
+    "p50": 0.004953861236572266,
+    "p95": 0.006924152374267578,
+    "max": 0.027771949768066406
+  },
+  "raw_source_backward_steps": 0,
+  "imu_messages_per_odom": 20.008785529715762,
+  "full_run_warning_counts": {
+    "imu loop back": 0,
+    "imu time stamp Jumps": 0,
+    "lidar loop back": 0,
+    "Received an empty point cloud": 0
+  },
+  "full_run_windows": [
+    {
+      "start_s": 0,
+      "end_s": 30,
+      "imu_callback_hz": 173.57292219089865,
+      "imu_age_first_s": 2.4850311279296875,
+      "imu_age_last_s": 6.313976287841797,
+      "lidar_callback_hz": 10.2
+    },
+    {
+      "start_s": 30,
+      "end_s": 60,
+      "imu_callback_hz": 171.1646699415005,
+      "imu_age_first_s": 6.4422643184661865,
+      "imu_age_last_s": 10.737187385559082,
+      "lidar_callback_hz": 10.0
+    },
+    {
+      "start_s": 60,
+      "end_s": 90,
+      "imu_callback_hz": 166.87649887958423,
+      "imu_age_first_s": 10.8224036693573,
+      "imu_age_last_s": 15.783958911895752,
+      "lidar_callback_hz": 10.0
+    },
+    {
+      "start_s": 90,
+      "end_s": 120,
+      "imu_callback_hz": 171.87362945964384,
+      "imu_age_first_s": 15.874040126800537,
+      "imu_age_last_s": 20.077815771102905,
+      "lidar_callback_hz": 10.0
+    },
+    {
+      "start_s": 120,
+      "end_s": 150,
+      "imu_callback_hz": 172.31261202005186,
+      "imu_age_first_s": 20.16645312309265,
+      "imu_age_last_s": 24.311761617660522,
+      "lidar_callback_hz": 10.0
+    },
+    {
+      "start_s": 150,
+      "end_s": 180,
+      "imu_callback_hz": 168.74985627984213,
+      "imu_age_first_s": 24.441885232925415,
+      "imu_age_last_s": 29.1081805229187,
+      "lidar_callback_hz": 10.0
+    },
+    {
+      "start_s": 180,
+      "end_s": 240,
+      "imu_callback_hz": 158.31684785242464,
+      "imu_age_first_s": 29.205907821655273,
+      "imu_age_last_s": 41.68479108810425,
+      "lidar_callback_hz": 10.0
+    },
+    {
+      "start_s": 240,
+      "end_s": 300,
+      "imu_callback_hz": 151.2668091623261,
+      "imu_age_first_s": 41.821683406829834,
+      "imu_age_last_s": 56.39898633956909,
+      "lidar_callback_hz": 10.0
+    },
+    {
+      "start_s": 300,
+      "end_s": 390,
+      "imu_callback_hz": 137.14808441430986,
+      "imu_age_first_s": 56.5368926525116,
+      "imu_age_last_s": 84.77392077445984,
+      "lidar_callback_hz": 10.0
+    },
+    {
+      "start_s": 390,
+      "end_s": 600,
+      "imu_callback_hz": 133.33569346368614,
+      "imu_age_first_s": 84.91206288337708,
+      "imu_age_last_s": 154.8526964187622,
+      "lidar_callback_hz": 10.0
+    },
+    {
+      "start_s": 600,
+      "end_s": 800,
+      "imu_callback_hz": 131.74941419972336,
+      "imu_age_first_s": 154.9917562007904,
+      "imu_age_last_s": 223.15365481376648,
+      "lidar_callback_hz": 9.995
+    }
+  ],
+  "bag_window_gap_phases": [
+    {
+      "start_s": 0,
+      "end_s": 33.7,
+      "count": 293,
+      "gap_s": {
+        "min": 0.07076048851013184,
+        "p50": 0.1074528694152832,
+        "p95": 0.12965621948242184,
+        "max": 0.20555663108825684
+      },
+      "time_fraction": 0.9466164472902563
+    },
+    {
+      "start_s": 33.7,
+      "end_s": 130,
+      "count": 764,
+      "gap_s": {
+        "min": 0.07349491119384766,
+        "p50": 0.11526966094970703,
+        "p95": 0.153877854347229,
+        "max": 0.20447134971618652
+      },
+      "time_fraction": 0.9418642211430789
+    },
+    {
+      "start_s": 130,
+      "end_s": 160,
+      "count": 218,
+      "gap_s": {
+        "min": 0.08872580528259277,
+        "p50": 0.12791121006011963,
+        "p95": 0.1822922587394714,
+        "max": 0.20108914375305176
+      },
+      "time_fraction": 0.945112156867981
+    },
+    {
+      "start_s": 160,
+      "end_s": 200,
+      "count": 273,
+      "gap_s": {
+        "min": 0.09511041641235352,
+        "p50": 0.13745427131652832,
+        "p95": 0.16997485160827636,
+        "max": 0.20007920265197754
+      },
+      "time_fraction": 0.9468007683753967
+    },
+    {
+      "start_s": 200,
+      "end_s": 256.497599782,
+      "count": 387,
+      "gap_s": {
+        "min": 0.09873294830322266,
+        "p50": 0.13655853271484375,
+        "p95": 0.1662675142288208,
+        "max": 0.20907378196716309
+      },
+      "time_fraction": 0.9440725596975341
+    }
+  ],
+  "inertial_values": [
+    {
+      "name": "stationary_source_interval",
+      "source_relative_to_first_lidar_s": [
+        115,
+        231
+      ],
+      "count": 23199,
+      "acceleration_norm_in_driver_units": {
+        "min": 0.9613609569172444,
+        "p50": 0.9923737879234159,
+        "p95": 1.0046076085431104,
+        "max": 1.0349181096563582
+      },
+      "angular_rate_norm_rad_s": {
+        "min": 0.008896233352616375,
+        "p50": 0.020902462889403724,
+        "p95": 0.026832913760188787,
+        "max": 0.05128420031218192
+      }
+    },
+    {
+      "name": "moving_source_interval",
+      "source_relative_to_first_lidar_s": [
+        232,
+        308
+      ],
+      "count": 15200,
+      "acceleration_norm_in_driver_units": {
+        "min": 0.08247922994657504,
+        "p50": 0.9957790808710523,
+        "p95": 1.4181219373341376,
+        "max": 5.814409373031796
+      },
+      "angular_rate_norm_rad_s": {
+        "min": 0.0021307006330897357,
+        "p50": 0.13883630922333434,
+        "p95": 1.1900242824858593,
+        "max": 7.319072345024334
+      }
+    }
+  ],
+  "caveats": [
+    "Source scan timestamps are reconstructed from matching estimator logs and a verified shared time origin; logged text precision limits resolution to about 0.5 ms.",
+    "Callback gaps are not a CPU profile: propagation, estimation, map update, publication, I/O, and OS scheduling cannot be separated from these gaps alone.",
+    "No original driver publication times, DDS reader queue lengths, or Ethernet time_type were recorded; the upstream contribution is not uniquely isolated.",
+    "imu.txt stores adjacent-sample averages used for propagation, not original raw IMU packets; nonzero acceleration/gyro is not a hardware calibration test."
+  ]
+}
