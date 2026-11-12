@@ -1,0 +1,184 @@
+FAST-LIVO2 source commit: 96823049e5b0d394de64c135931114fb30006523
+
+LIVMapper.cpp sha256: 443b8b79f0cbf19641cbc38d3db79fd0fbd87b799973f8a3b37f6aeeac4a7c39
+
+366: void LIVMapper::processImu() 
+367: {
+368:   LIO_DIAG_BEGIN(diag_function, "process_imu");
+369: #ifdef ENABLE_LIO_DIAGNOSTICS
+370:   diag_function.row.state_before_s = LidarMeasures.last_lio_update_time;
+371: #endif
+372:   // double t0 = omp_get_wtime();
+373: 
+374:   p_imu->Process2(LidarMeasures, _state, feats_undistort);
+375: 
+376:   if (gravity_align_en) gravityAlignment();
+377: 
+378:   state_propagat = _state;
+379:   voxelmap_manager->state_ = _state;
+380:   voxelmap_manager->feats_undistort_ = feats_undistort;
+381: #ifdef ENABLE_LIO_DIAGNOSTICS
+382:   diag_function.row.scan_end_s = LidarMeasures.last_lio_update_time;
+383: #endif
+384: 
+385:   // double t_prop = omp_get_wtime();
+386: 
+387:   // std::cout << "[ Mapping ] feats_undistort: " << feats_undistort->size() << std::endl;
+388:   // std::cout << "[ Mapping ] predict cov: " << _state.cov.diagonal().transpose() << std::endl;
+389:   // std::cout << "[ Mapping ] predict sta: " << state_propagat.pos_end.transpose() << state_propagat.vel_end.transpose() << std::endl;
+390: }
+391: 
+
+685: void LIVMapper::run(rclcpp::Node::SharedPtr &node) 
+686: {
+687:   rclcpp::Rate rate(5000);
+688: #ifdef ENABLE_LIO_DIAGNOSTICS
+689:   double previous_complete = 0, wait_chain_start = 0, wait_window_start = 0;
+690:   double wait_spin_ms = 0, wait_sync_ms = 0, wait_sleep_ms = 0;
+
+725:   while (rclcpp::ok()) 
+726:   {
+727: #ifdef ENABLE_LIO_DIAGNOSTICS
+728:     const double cycle_start = fastlivo_diag::steadySeconds();
+729:     diagnostics->beginInputLoop();
+730: #endif
+731:     rclcpp::spin_some(this->node);
+732: #ifdef ENABLE_LIO_DIAGNOSTICS
+733:     const double spin_end = fastlivo_diag::steadySeconds();
+734:     auto sync_before = diagnostics->row("sync_before", spin_end);
+735:     diagnosticQueues(sync_before);
+736: #endif
+737:     if (!sync_packages(LidarMeasures)) 
+738:     {
+
+1070: void LIVMapper::imu_cbk(const sensor_msgs::msg::Imu::ConstSharedPtr &msg_in)
+1071: {
+1072: #ifdef ENABLE_LIO_DIAGNOSTICS
+1073:   auto diag_callback = diagnostics->scope("imu_callback");
+1074:   diag_callback.row.scan_end_s = fastlivo_diag::missing;
+1075:   diag_callback.row.ros_s = this->node->get_clock()->now().seconds();
+1076:   diag_callback.row.raw_stamp_s = stamp2Sec(msg_in->header.stamp);
+1077:   diag_callback.row.input_points = 1;
+1078:   diag_callback.row.status = -1;
+1079:   if (diagnostic_last_imu_callback > 0)
+1080:     diag_callback.row.callback_gap_ms = (diag_callback.row.start_steady_s - diagnostic_last_imu_callback) * 1000;
+1081:   diagnostic_last_imu_callback = diag_callback.row.start_steady_s;
+1082:   diagnosticQueues(diag_callback.row);
+1083: #endif
+1084:   if (!imu_en) return;
+1085: 
+1086: #ifdef ENABLE_LIO_DIAGNOSTICS
+1087:   diag_callback.row.status = -2;
+1088: #endif
+1089:   if (last_timestamp_lidar < 0.0) return;
+1090:   RCLCPP_INFO(this->node->get_logger(), "get imu at time: %.6f", stamp2Sec(msg_in->header.stamp));
+1091:   sensor_msgs::msg::Imu::SharedPtr msg(new sensor_msgs::msg::Imu(*msg_in));
+1092:   msg->header.stamp = sec2Stamp(stamp2Sec(msg->header.stamp) - imu_time_offset);
+1093:   double timestamp = stamp2Sec(msg->header.stamp);
+1094: #ifdef ENABLE_LIO_DIAGNOSTICS
+1095:   diag_callback.row.status = -3;
+1096: #endif
+1097: 
+1098:   if (fabs(last_timestamp_lidar - timestamp) > 0.5 && (!ros_driver_fix_en))
+1099:   {
+1100:     RCLCPP_WARN(this->node->get_logger(), "IMU and LiDAR not synced! delta time: %lf .\n", last_timestamp_lidar - timestamp);
+1101:   }
+1102: 
+1103:   if (ros_driver_fix_en) timestamp += std::round(last_timestamp_lidar - timestamp);
+1104:   msg->header.stamp = sec2Stamp(timestamp);
+1105: #ifdef ENABLE_LIO_DIAGNOSTICS
+1106:   diag_callback.row.corrected_stamp_s = timestamp;
+1107: #endif
+1108: 
+1109:   mtx_buffer.lock();
+1110: 
+1111:   if (last_timestamp_imu > 0.0 && timestamp < last_timestamp_imu)
+1112:   {
+1113:     mtx_buffer.unlock();
+1114:     sig_buffer.notify_all();
+1115:     RCLCPP_ERROR(this->node->get_logger(), "imu loop back, offset: %lf \n", last_timestamp_imu - timestamp);
+1116:     return;
+1117:   }
+1118: 
+1119:   if (last_timestamp_imu > 0.0 && timestamp > last_timestamp_imu + 0.2)
+1120:   {
+1121: #ifdef ENABLE_LIO_DIAGNOSTICS
+1122:     diag_callback.row.status = -4;
+1123: #endif
+1124:     RCLCPP_WARN(this->node->get_logger(), "imu time stamp Jumps %0.4lf seconds \n", timestamp - last_timestamp_imu);
+1125:     mtx_buffer.unlock();
+1126:     sig_buffer.notify_all();
+1127:     return;
+1128:   }
+1129: 
+1130:   last_timestamp_imu = timestamp;
+1131: 
+1132:   imu_buffer.push_back(msg);
+1133: #ifdef ENABLE_LIO_DIAGNOSTICS
+1134:   diag_callback.row.status = 1;
+1135:   diagnosticQueues(diag_callback.row);
+1136: #endif
+1137:   cout<<"got imu: "<<timestamp<<" imu size "<<imu_buffer.size()<<endl;
+1138:   mtx_buffer.unlock();
+1139:   if (imu_prop_enable)
+1140:   {
+1141:     mtx_buffer_imu_prop.lock();
+1142:     if (imu_prop_enable && !p_imu->imu_need_init) { prop_imu_buffer.push_back(*msg); }
+1143:     newest_imu = *msg;
+1144:     new_imu = true;
+1145:     mtx_buffer_imu_prop.unlock();
+1146:   }
+1147: #ifdef ENABLE_LIO_DIAGNOSTICS
+1148:   diagnosticQueues(diag_callback.row);
+
+1652: void LIVMapper::publish_odometry(const rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPtr &pubOdomAftMapped)
+1653: {
+1654:   LIO_DIAG_BEGIN(diag_function, "odom_publish");
+1655:   odomAftMapped.header.frame_id = "camera_init";
+1656:   odomAftMapped.child_frame_id = "aft_mapped";
+1657:   odomAftMapped.header.stamp = this->node->get_clock()->now(); //.ros::Time()fromSec(last_timestamp_lidar);
+1658:   set_posestamp(odomAftMapped.pose.pose);
+1659: 
+1660:   static std::shared_ptr<tf2_ros::TransformBroadcaster> br;
+1661:   LIO_DIAG_BEGIN(diag_broadcaster, "tf_broadcaster_create");
+1662:   br = std::make_shared<tf2_ros::TransformBroadcaster>(this->node);
+1663:   LIO_DIAG_END(diag_broadcaster);
+1664:   tf2::Transform transform;
+1665:   tf2::Quaternion q;
+1666:   transform.setOrigin(tf2::Vector3(_state.pos_end(0), _state.pos_end(1), _state.pos_end(2)));
+1667:   q.setW(geoQuat.w);
+1668:   q.setX(geoQuat.x);
+1669:   q.setY(geoQuat.y);
+1670:   q.setZ(geoQuat.z);
+1671:   transform.setRotation(q);
+1672:   LIO_DIAG_BEGIN(diag_tf_send, "tf_send");
+1673:   br->sendTransform(geometry_msgs::msg::TransformStamped(createTransformStamped(transform, odomAftMapped.header.stamp, "camera_init", "aft_mapped")));
+1674:   LIO_DIAG_END(diag_tf_send);
+1675: #ifdef ENABLE_LIO_DIAGNOSTICS
+1676:   diag_function.row.ros_s = this->node->get_clock()->now().seconds();
+1677:   diag_function.row.raw_stamp_s = stamp2Sec(odomAftMapped.header.stamp);
+1678:   diag_function.row.scan_end_s = LidarMeasures.last_lio_update_time;
+1679:   diag_function.row.status = 1;
+1680:   diagnosticQueues(diag_function.row);
+1681: #endif
+1682:   LIO_DIAG_BEGIN(diag_odom_send, "odom_send");
+1683:   pubOdomAftMapped->publish(odomAftMapped);
+1684:   LIO_DIAG_END(diag_odom_send);
+1685: #ifdef ENABLE_LIO_DIAGNOSTICS
+1686:   diagnostics->odom_published = true;
+1687: #endif
+1688: }
+1689: 
+1690: void LIVMapper::publish_mavros(const rclcpp::Publisher<geometry_msgs::msg::PoseStamped>::SharedPtr &mavros_pose_publisher)
+1691: {
+1692:   LIO_DIAG_BEGIN(diag_function, "mavros_publish");
+1693:   msg_body_pose.header.stamp = this->node->get_clock()->now();
+1694:   msg_body_pose.header.frame_id = "camera_init";
+1695:   set_posestamp(msg_body_pose.pose);
+1696:   mavros_pose_publisher->publish(msg_body_pose);
+1697: }
+1698: 
+1699: void LIVMapper::publish_path(const rclcpp::Publisher<nav_msgs::msg::Path>::SharedPtr &pubPath)
+1700: {
+1701:   LIO_DIAG_BEGIN(diag_function, "path_publish");
+1702:   set_posestamp(msg_body_pose.pose);
