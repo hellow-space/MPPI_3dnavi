@@ -162,7 +162,7 @@ controller_server:
       temperature: 0.15
       gamma: 0.02
       motion_model: "DiffDrive"
-      visualize: true
+      visualize: false
       reset_period: 1.0 # (only in Humble)
       TrajectoryVisualizer:
         # 降低 MarkerArray 构建/传输开销，保留 RViz 轨迹显示；不减少优化采样。

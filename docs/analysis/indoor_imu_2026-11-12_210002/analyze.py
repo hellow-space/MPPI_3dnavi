@@ -253,7 +253,7 @@ def main():
     fig.tight_layout();fig.savefig(OUT/'indoor_timing.png',dpi=150);plt.close(fig)
     # Store compact, verifiable matches without copying point clouds.
     with (OUT/'matched_odom.csv').open('w') as f:
-        w=csv.writer(f);w.writerow(['recorder_s','odom_header_s','frame_id','scan_end_s','state_age_ms'])
+        w=csv.writer(f,lineterminator='\n');w.writerow(['recorder_s','odom_header_s','frame_id','scan_end_s','state_age_ms'])
         for a,b in od_pairs:w.writerow([a['arrival'],a['header'],int(b['frame_id']),b['scan_end_s'],b['age_s']*1000])
     print('Wrote metrics.json, indoor_timing.png, matched_odom.csv')
     for k in ['streams','matched_inputs_outputs','overlap_stages','lidar','imu_values','odometry_state_age_ms','gyro_vs_lio_increment_residual_deg','warning_error_logs']:
