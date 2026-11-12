@@ -1,0 +1,154 @@
+#!/usr/bin/env bash
+
+# 计时版：沿用 start_all_height_jump.sh 三阶段流程，FAST-LIVO2 使用独立诊断安装。
+# 使用：./scripts/start_all_height_jump_timing.sh [--dry-run]
+# 调整等待时间：LIVO_WAIT_SECONDS=10 ELEVATION_WAIT_SECONDS=10 ./scripts/start_all_height_jump_timing.sh
+# 等待时间仅用于错开启动，不代表节点已经就绪。
+set -eo pipefail
+
+PROJECT_ROOT=/home/nvidia/MPPI_3dnavi
+SESSION=livo_system_timing
+DIAG_PREFIX=/home/nvidia/.cache/fastlivo_timing_install/on
+TIMING_ROOT=${FASTLIVO_TIMING_DIR:-/home/nvidia/fastlivo_timing}
+LIVO_WAIT_SECONDS=${LIVO_WAIT_SECONDS:-5}
+ELEVATION_WAIT_SECONDS=${ELEVATION_WAIT_SECONDS:-5}
+DRY_RUN=false
+
+case "${1:-}" in
+    '') ;;
+    --dry-run) DRY_RUN=true ;;
+    *) echo "用法：$0 [--dry-run]" >&2; exit 1 ;;
+esac
+if (( $# > 1 )); then
+    echo "用法：$0 [--dry-run]" >&2
+    exit 1
+fi
+if [[ ! $LIVO_WAIT_SECONDS =~ ^[0-9]+$ || ! $ELEVATION_WAIT_SECONDS =~ ^[0-9]+$ ]]; then
+    echo '等待时间必须是非负整数（秒）。' >&2
+    exit 1
+fi
+
+for dependency in gnome-terminal tmux docker; do
+    command -v "$dependency" >/dev/null || { echo "缺少命令：$dependency" >&2; exit 1; }
+done
+for file in /opt/ros/humble/setup.bash "$PROJECT_ROOT/install/setup.bash" \
+    "$DIAG_PREFIX/share/fast_livo/launch/nav_test.py" "$PROJECT_ROOT/scripts/start_navigation_height_jump.sh"; do
+    [[ -r $file ]] || { echo "找不到或无法读取：$file" >&2; exit 1; }
+done
+
+run() {
+    if "$DRY_RUN"; then
+        printf '[预览] '
+        printf '%q ' "$@"
+        printf '\n'
+    else
+        "$@"
+    fi
+}
+
+cd "$PROJECT_ROOT"
+# ROS 的 setup 脚本可能引用未定义变量，因此本脚本不启用 set -u。
+run source /opt/ros/humble/setup.bash
+run source install/setup.bash
+export ROS_DOMAIN_ID=42
+export RMW_IMPLEMENTATION=rmw_cyclonedds_cpp
+echo "ROS_DOMAIN_ID=$ROS_DOMAIN_ID  RMW_IMPLEMENTATION=$RMW_IMPLEMENTATION"
+
+# 在任何启动操作前检查，避免原版脚本直接杀旧会话的行为。
+if ! "$DRY_RUN"; then
+    for session in livo_system livo_system_timing mppi_nav_height_jump; do
+        if tmux has-session -t "=$session" 2>/dev/null; then
+            echo "已有会话 $session。请先运行对应停止脚本（计时版用 stop_all_height_jump_timing.sh）。" >&2
+            exit 1
+        fi
+    done
+    if pgrep -f '(^|/)fastlivo_mapping([[:space:]]|$)' >/dev/null; then
+        echo '已有 FAST-LIVO2 进程，请先结束旧定位再启动计时版。' >&2
+        exit 1
+    fi
+fi
+DIAG_EXE="$DIAG_PREFIX/lib/fast_livo/fastlivo_mapping"
+if [[ ! -x $DIAG_EXE ]] || ! grep -a -q 'FASTLIVO_TIMING_DIR' "$DIAG_EXE"; then
+    echo "缺少带计时代码的可执行文件：$DIAG_EXE" >&2
+    exit 1
+fi
+if ! "$DRY_RUN"; then
+    selected_prefix=$(
+        source /home/nvidia/wsnew/ws_livox/install/setup.bash
+        export AMENT_PREFIX_PATH="$DIAG_PREFIX:${AMENT_PREFIX_PATH:-}"
+        ros2 pkg prefix fast_livo
+    )
+    if [[ $selected_prefix != "$DIAG_PREFIX" ]]; then
+        echo "诊断包路径不匹配：$selected_prefix" >&2
+        exit 1
+    fi
+    mkdir -p -- "$TIMING_ROOT"
+    RUN_DIR=$(mktemp -d "$TIMING_ROOT/session_$(date +%Y%m%d_%H%M%S).XXXXXX")
+else
+    RUN_DIR="$TIMING_ROOT/session_PREVIEW"
+fi
+# 使用绝对路径，窗格切换工作目录后仍然写入同一实验目录。
+if ! "$DRY_RUN"; then RUN_DIR=$(realpath -- "$RUN_DIR"); fi
+echo "计时版安装：$DIAG_PREFIX"
+echo "本次计时目录：$RUN_DIR（节点在其中创建 run_*/events.csv）"
+
+# 现有 tmux 服务端可能保留旧环境；各个进程在自身命令中明确设置 ROS 参数。
+# exec + remain-on-exit 让 stop 脚本可以确认窗格内 launch 真正退出。
+COMMON_ENV='source /opt/ros/humble/setup.bash && source /home/nvidia/wsnew/ws_livox/install/setup.bash && export ROS_DOMAIN_ID=42 RMW_IMPLEMENTATION=rmw_cyclonedds_cpp'
+DRIVER_BODY="$COMMON_ENV"' && cd /home/nvidia/wsnew/ws_livox && exec ros2 launch livox_ros_driver2 msg_MID360_launch.py'
+LIO_BODY="$COMMON_ENV"' && export AMENT_PREFIX_PATH="$1:${AMENT_PREFIX_PATH:-}" FASTLIVO_TIMING_DIR="$2" && cd /home/nvidia/wsnew/ws_livox && test "$(ros2 pkg prefix fast_livo)" = "$1" && exec ros2 launch fast_livo nav_test.py'
+PCL_BODY='source /opt/ros/humble/setup.bash && cd /home/nvidia/MPPI_3dnavi && source install/setup.bash && export ROS_DOMAIN_ID=42 RMW_IMPLEMENTATION=rmw_cyclonedds_cpp && exec ros2 launch fishbot_navigation2 pcl_to_scan.launch.py'
+printf -v DRIVER_COMMAND '%q ' bash -c "$DRIVER_BODY"
+printf -v LIO_COMMAND '%q ' bash -c "$LIO_BODY" bash "$DIAG_PREFIX" "$RUN_DIR"
+printf -v PCL_COMMAND '%q ' bash -c "$PCL_BODY"
+
+echo '[1/3] 启动雷达与计时版定位（LIVO TIMING 窗口）'
+run tmux new-session -d -s "$SESSION" -n main
+run tmux set-option -w -t "$SESSION:0" remain-on-exit on
+run tmux set-option -t "$SESSION" mouse on
+run tmux set-option -t "$SESSION" pane-border-status top
+run tmux set-option -t "$SESSION" pane-border-format ' #{pane_index} | #{pane_title} '
+run tmux set-environment -t "$SESSION" FASTLIVO_TIMING_DIR "$RUN_DIR"
+run tmux split-window -h -t "$SESSION:0.0"
+run tmux split-window -v -t "$SESSION:0.1"
+run tmux select-pane -t "$SESSION:0.0" -T 'Livox Driver'
+run tmux select-pane -t "$SESSION:0.1" -T 'FAST-LIVO2 TIMING'
+run tmux select-pane -t "$SESSION:0.2" -T 'PCL'
+run tmux respawn-pane -k -t "$SESSION:0.0" "$DRIVER_COMMAND"
+run sleep 2
+run tmux respawn-pane -k -t "$SESSION:0.1" "$LIO_COMMAND"
+run sleep 2
+run tmux respawn-pane -k -t "$SESSION:0.2" "$PCL_COMMAND"
+run gnome-terminal --window --title='LIVO TIMING' -- bash -c "tmux attach-session -t $SESSION"
+run sleep "$LIVO_WAIT_SECONDS"
+
+echo '[2/3] 启动高程图（独立 Elevation Map 窗口）'
+run bash -c 'docker start elevation_env >/dev/null'
+ELEVATION_COMMAND=$(cat <<'COMMAND'
+# 直接让 Docker 客户端接管终端；停止容器后进程退出，窗口随之关闭。
+exec docker exec -it elevation_env bash -lc '
+cd /root/elevation_map &&
+source /opt/ros/humble/setup.bash &&
+source install/setup.bash &&
+export ROS_DOMAIN_ID=42 &&
+export RMW_IMPLEMENTATION=rmw_cyclonedds_cpp &&
+exec ros2 launch elevation_mapping_cupy raw_elevation.launch.py
+'
+COMMAND
+)
+run gnome-terminal --window --title='Elevation Map' -- bash -c "$ELEVATION_COMMAND"
+run sleep "$ELEVATION_WAIT_SECONDS"
+
+if ! "$DRY_RUN"; then
+    tmux set-environment -g ROS_DOMAIN_ID "$ROS_DOMAIN_ID"
+    tmux set-environment -g RMW_IMPLEMENTATION "$RMW_IMPLEMENTATION"
+fi
+echo '[3/3] 启动 HeightJump 导航（独立导航窗口）'
+run bash -c 'cd /home/nvidia/MPPI_3dnavi && ./scripts/start_navigation_height_jump.sh'
+
+if "$DRY_RUN"; then
+    echo '预览结束：未启动雷达、容器或导航。'
+else
+    echo '三阶段启动命令已执行，请在各自终端查看节点日志。'
+    echo '停止请用：./scripts/stop_all_height_jump_timing.sh'
+fi
