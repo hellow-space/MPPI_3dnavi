@@ -8,7 +8,8 @@ set -eo pipefail
 
 PROJECT_ROOT=/home/nvidia/MPPI_3dnavi
 SESSION=livo_system_timing
-DIAG_PREFIX=/home/nvidia/.cache/fastlivo_timing_install/on
+DIAG_PREFIX=/home/nvidia/.cache/fastlivo_timing_install/on_optimized_0b4da33
+EXPECTED_SOURCE_COMMIT=0b4da33843cd74593fc5df0dafc9fc848ece343a
 TIMING_ROOT=${FASTLIVO_TIMING_DIR:-/home/nvidia/fastlivo_timing}
 LIVO_WAIT_SECONDS=${LIVO_WAIT_SECONDS:-5}
 ELEVATION_WAIT_SECONDS=${ELEVATION_WAIT_SECONDS:-5}
@@ -33,6 +34,8 @@ for dependency in gnome-terminal tmux docker; do
 done
 for file in /opt/ros/humble/setup.bash "$PROJECT_ROOT/install/setup.bash" \
     "$DIAG_PREFIX/share/fast_livo/launch/nav_test.py" \
+    "$DIAG_PREFIX/share/fast_livo/config/nav_test.yaml" \
+    "$DIAG_PREFIX/share/fast_livo/FASTLIVO_BUILD_ID" \
     "$PROJECT_ROOT/scripts/lib/navigation_session.bash"; do
     [[ -r $file ]] || { echo "找不到或无法读取：$file" >&2; exit 1; }
 done
@@ -66,6 +69,32 @@ if [[ ! -x $DIAG_EXE ]] || ! grep -a -q 'FASTLIVO_TIMING_DIR' "$DIAG_EXE"; then
     echo "缺少带计时代码的可执行文件：$DIAG_EXE" >&2
     exit 1
 fi
+BUILD_ID_FILE="$DIAG_PREFIX/share/fast_livo/FASTLIVO_BUILD_ID"
+CONFIG_FILE="$DIAG_PREFIX/share/fast_livo/config/nav_test.yaml"
+LAUNCH_FILE="$DIAG_PREFIX/share/fast_livo/launch/nav_test.py"
+for expected_id in \
+    "source_commit=$EXPECTED_SOURCE_COMMIT" \
+    'diagnostics=ON' \
+    'openmp_threads=8' \
+    'filter_size_surf=0.15'; do
+    if ! grep -Fqx "$expected_id" "$BUILD_ID_FILE"; then
+        echo "FAST-LIVO2 安装身份不匹配：$expected_id" >&2
+        exit 1
+    fi
+done
+EXPECTED_BINARY_SHA=$(awk -F= '$1 == "binary_sha256" { print $2 }' "$BUILD_ID_FILE")
+EXPECTED_CONFIG_SHA=$(awk -F= '$1 == "config_sha256" { print $2 }' "$BUILD_ID_FILE")
+EXPECTED_LAUNCH_SHA=$(awk -F= '$1 == "launch_sha256" { print $2 }' "$BUILD_ID_FILE")
+ACTUAL_BINARY_SHA=$(sha256sum "$DIAG_EXE" | awk '{ print $1 }')
+ACTUAL_CONFIG_SHA=$(sha256sum "$CONFIG_FILE" | awk '{ print $1 }')
+ACTUAL_LAUNCH_SHA=$(sha256sum "$LAUNCH_FILE" | awk '{ print $1 }')
+if [[ $ACTUAL_BINARY_SHA != "$EXPECTED_BINARY_SHA" || \
+      $ACTUAL_CONFIG_SHA != "$EXPECTED_CONFIG_SHA" || \
+      $ACTUAL_LAUNCH_SHA != "$EXPECTED_LAUNCH_SHA" ]]; then
+    echo 'FAST-LIVO2 二进制、配置或 launch 文件与已登记安装不一致。' >&2
+    exit 1
+fi
+echo "FAST-LIVO2 构建：source=$EXPECTED_SOURCE_COMMIT OpenMP=8 filter_size_surf=0.15 sha256=$ACTUAL_BINARY_SHA"
 if ! "$DRY_RUN"; then
     selected_prefix=$(
         source /home/nvidia/wsnew/ws_livox/install/setup.bash

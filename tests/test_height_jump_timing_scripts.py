@@ -52,7 +52,7 @@ esac''',
     def test_start_preview_has_no_side_effects(self):
         result = self.run_script("start_all_height_jump_timing.sh", "--dry-run")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("fastlivo_timing_install/on", result.stdout)
+        self.assertIn("fastlivo_timing_install/on_optimized_0b4da33", result.stdout)
         self.assertIn("livo_system_timing", result.stdout)
         self.assertFalse((self.base / "data").exists())
         self.assertEqual(self.log.read_text(), "")
@@ -81,7 +81,7 @@ esac''',
         self.assertEqual(result.returncode, 0, result.stderr)
         calls = self.log.read_text()
         self.assertIn("new-session -d -s livo_system_timing", calls)
-        self.assertIn("fastlivo_timing_install/on", calls)
+        self.assertIn("fastlivo_timing_install/on_optimized_0b4da33", calls)
         self.assertIn("FASTLIVO_TIMING_DIR", calls)
         self.assertIn("remain-on-exit on", calls)
         self.assertIn("docker start elevation_env", calls)
@@ -97,7 +97,7 @@ esac''',
             'printf "SELECTED=%s\\nDATA=%s\\nROS=%s\\n" "$(ros2 pkg prefix fast_livo)" "$FASTLIVO_TIMING_DIR" "$ROS_DOMAIN_ID"')
         checked = subprocess.run(command, env=self.env, text=True, capture_output=True)
         self.assertEqual(checked.returncode, 0, checked.stderr)
-        self.assertIn("SELECTED=/home/nvidia/.cache/fastlivo_timing_install/on", checked.stdout)
+        self.assertIn("SELECTED=/home/nvidia/.cache/fastlivo_timing_install/on_optimized_0b4da33", checked.stdout)
         self.assertIn(f"DATA={self.base / 'data'}/session_", checked.stdout)
         self.assertIn("ROS=42", checked.stdout)
 
