@@ -85,6 +85,8 @@ esac''',
         self.assertIn("FASTLIVO_TIMING_DIR", calls)
         self.assertIn("remain-on-exit on", calls)
         self.assertIn("docker start elevation_env", calls)
+        self.assertIn("new-session -d -s mppi_nav_height_jump", calls)
+        self.assertIn("nav2_params_height_jump.yaml", calls)
         self.assertEqual(len(list((self.base / "data").glob("session_*"))), 1)
         # Execute the actual pane environment setup with only the final launch
         # replaced by a print. This checks shell quoting and paths containing spaces.

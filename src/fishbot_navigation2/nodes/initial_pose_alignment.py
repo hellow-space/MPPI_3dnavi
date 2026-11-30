@@ -91,7 +91,8 @@ def build_alignment(camera_base, xy, yaw, up_camera, previous=None, initial_base
 def stationary_window(samples, reference_ns, now_ns, *, window_seconds=1., min_samples=20,
                       max_data_age=.5, pair_tolerance=.05, max_gyro=.08,
                       max_acc_cv=.03, max_direction_spread_deg=2.):
-    """Return synchronized stationary IMU samples and specific-force UP in IMU frame.
+    """
+    Return synchronized stationary IMU samples and specific-force UP in IMU frame.
 
     Magnitude stability is relative, supporting both g and m/s^2 driver units.
     A constant linear acceleration cannot be distinguished from gravity here;

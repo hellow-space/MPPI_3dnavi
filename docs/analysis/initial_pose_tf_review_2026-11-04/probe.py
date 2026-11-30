@@ -3,6 +3,7 @@
 import importlib.util
 import json
 import pickle
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -14,7 +15,8 @@ from tf2_ros import Buffer
 
 OUT = Path(__file__).resolve().parent
 ROOT = OUT.parents[2]
-spec = importlib.util.spec_from_file_location('reviewed_initial_pose_tf', ROOT/'scripts/initial_pose_tf.py')
+sys.path.insert(0, str(ROOT / 'src/fishbot_navigation2/nodes'))
+spec = importlib.util.spec_from_file_location('reviewed_initial_pose_tf', ROOT/'src/fishbot_navigation2/nodes/initial_pose_tf.py')
 module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)  # main guard prevents ROS initialization.
 

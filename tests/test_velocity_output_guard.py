@@ -31,7 +31,7 @@ def load_module(name, path):
     return module
 
 
-guard_module = load_module("velocity_guard_under_test", ROOT / "src/keep_zero.py")
+guard_module = load_module("velocity_guard_under_test", ROOT / "src/fishbot_navigation2/nodes/keep_zero.py")
 
 
 def launch_remaps(filename):

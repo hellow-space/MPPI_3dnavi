@@ -22,8 +22,8 @@ from std_srvs.srv import Trigger
 from tf2_ros import Buffer, TransformBroadcaster, StaticTransformBroadcaster, TransformListener
 
 ROOT=Path(__file__).resolve().parents[3]
-sys.path.insert(0,str(ROOT/'scripts'))
-spec=importlib.util.spec_from_file_location('smoke_initial_pose',ROOT/'scripts/initial_pose_tf.py')
+sys.path.insert(0,str(ROOT/'src/fishbot_navigation2/nodes'))
+spec=importlib.util.spec_from_file_location('smoke_initial_pose',ROOT/'src/fishbot_navigation2/nodes/initial_pose_tf.py')
 module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
 rclpy.init(args=['--ros-args','-p','imu_topic:=/review/imu','-p','map_frame:=review_map',
                 '-p','odom_frame:=review_camera','-p','base_frame:=review_base'])

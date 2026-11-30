@@ -61,7 +61,9 @@ source /opt/ros/humble/setup.bash
 source ~/你的工作空间/install/setup.bash
 ```
 
-录包与检查命令统一见[桌面录包指南](/home/nvidia/Desktop/rosbag_guide.md)。
+从仓库根目录录普通导航，运行 `./nav_experiment_toolkit/scripts/record_nav_baseline.sh`。录 HeightJump 或 HeightObstacle，运行 `./nav_experiment_toolkit/scripts/record_nav_elevation.sh`。两者分别保存到工具包的 `bags/nav_baseline/` 和 `bags/nav_elevation/`。按 Ctrl+C 结束。
+
+查看已有录包可运行 `./nav_experiment_toolkit/scripts/inspect_bag.sh BAG_DIR`。旧版精简录包入口见[脚本归档](../scripts/archive/README.md)。
 
 ## RViz 标准重播
 

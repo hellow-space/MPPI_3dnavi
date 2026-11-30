@@ -1,0 +1,1 @@
+../../../nav_experiment_toolkit/scripts/inspect_bag.sh

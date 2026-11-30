@@ -16,14 +16,7 @@ if (( $# > 1 )) || [[ ! $TIMEOUT =~ ^[0-9]+$ ]]; then
     echo '参数错误；TIMING_STOP_TIMEOUT_SECONDS 必须是非负整数。' >&2
     exit 1
 fi
-run_stop() {
-    if "$DRY_RUN"; then
-        printf '[预览] '; printf '%q ' "$@"; printf '\n'
-    elif ! "$@"; then
-        echo '本步骤关闭失败，继续关闭其余组件。' >&2
-        FAILED=1
-    fi
-}
+source "$PROJECT_ROOT/scripts/lib/height_stack_common.bash" || exit 1
 
 # 导航与高程图沿用公共名称，先核对归属再执行任何停止动作。
 if ! "$DRY_RUN"; then
@@ -42,7 +35,8 @@ if ! "$DRY_RUN"; then
 fi
 
 echo '[1/3] 关闭 HeightJump 导航、keep_zero 和 initial_pose_tf'
-run_stop bash "$PROJECT_ROOT/scripts/stop_navigation_height_jump.sh"
+source "$PROJECT_ROOT/scripts/lib/navigation_session.bash"
+run_stop stop_navigation_session height_jump
 echo '[2/3] 关闭高程图及 elevation_env 容器'
 run_stop docker stop --timeout 10 elevation_env
 echo '[3/3] 正常退出雷达、计时版 FAST-LIVO2 和 PCL，等待 CSV 写完'

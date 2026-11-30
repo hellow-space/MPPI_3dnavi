@@ -41,16 +41,16 @@ EOF
 chmod +x "$FAKE_BIN/tmux" "$FAKE_BIN/gnome-terminal" "$FAKE_BIN/sleep"
 
 FAKE_CALL_LOG="$CALL_LOG" PATH="$FAKE_BIN:$PATH" \
-    bash "$PROJECT_ROOT/scripts/start_navigation_height_obstacle.sh" >/dev/null
+    bash -euc 'source "$1"; start_navigation_session height_obstacle "$2"' bash "$PROJECT_ROOT/scripts/lib/navigation_session.bash" "$PROJECT_ROOT" >/dev/null
 
 grep -Fq -- 'tmux new-session -d -s mppi_nav_height_obstacle -n main' "$CALL_LOG"
 grep -Fq -- 'nav2_params_height_obstacle.yaml' "$CALL_LOG"
-grep -Fq -- 'python3\ keep_zero.py' "$CALL_LOG"
+grep -Fq -- 'ros2\ run\ fishbot_navigation2\ keep_zero.py' "$CALL_LOG"
 grep -Fq -- 'initial_pose_tf.py' "$CALL_LOG"
 
 : > "$CALL_LOG"
 FAKE_CALL_LOG="$CALL_LOG" FAKE_TMUX_HAS_SESSION_EXIT=0 PATH="$FAKE_BIN:$PATH" \
-    bash "$PROJECT_ROOT/scripts/stop_navigation_height_obstacle.sh" >/dev/null
+    bash -euc 'source "$1"; stop_navigation_session height_obstacle' bash "$PROJECT_ROOT/scripts/lib/navigation_session.bash" >/dev/null
 grep -Fq -- 'tmux kill-session -t mppi_nav_height_obstacle' "$CALL_LOG"
 
 printf 'PASS: HeightObstacle navigation start/stop scripts\n'

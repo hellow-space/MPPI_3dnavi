@@ -1,4 +1,5 @@
 import rclpy
+from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
 from sensor_msgs.msg import PointCloud2
 from sensor_msgs_py import point_cloud2
@@ -40,5 +41,15 @@ class FakeLocalPointCloud(Node):
 
 def main():
     rclpy.init()
-    rclpy.spin(FakeLocalPointCloud())
-    rclpy.shutdown()
+    node = FakeLocalPointCloud()
+    try:
+        rclpy.spin(node)
+    except (KeyboardInterrupt, ExternalShutdownException):
+        pass
+    finally:
+        node.destroy_node()
+        rclpy.try_shutdown()
+
+
+if __name__ == '__main__':
+    main()

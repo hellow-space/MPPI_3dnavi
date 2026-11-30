@@ -4,7 +4,7 @@
 
 ## 使用
 
-现有 HeightJump、HeightObstacle、2D with TF 和 DrawPath 启动脚本仍调用同一个入口，无需编译 Python 脚本。
+首次安装或更新后，在工作区根目录运行 `colcon build --symlink-install --packages-select fishbot_navigation2`，再 `source install/setup.bash`。HeightJump、HeightObstacle、2D 和手绘模式都会自动启动 `ros2 run fishbot_navigation2 initial_pose_tf.py`。
 
 1. 启动 Livox 与 FAST-LIVO，等待其初始化完成。
 2. 让机器人保持静止至少约 1 秒，再在 RViz 中点击 **2D Pose Estimate**；输入 frame 应为 `map`。

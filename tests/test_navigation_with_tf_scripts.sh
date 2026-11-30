@@ -82,18 +82,18 @@ assert_log_count() {
 }
 
 FAKE_CALL_LOG="$CALL_LOG" PATH="$FAKE_BIN:$PATH" \
-    bash "$PROJECT_ROOT/scripts/start_navigation_with_tf.sh" > /dev/null
+    bash "$PROJECT_ROOT/scripts/navigation.sh" start 2d > /dev/null
 
 assert_log_contains 'tmux new-session -d -s mppi_nav_with_tf -n main'
 assert_log_count 3 'tmux split-window'
 printf -v expected_navigation '%q' \
     "ros2 launch fishbot_navigation2 navigation2.launch.py params_file:=$PROJECT_ROOT/src/fishbot_navigation2/config/2d_params.yaml"
 printf -v expected_initial_pose '%q' \
-    "python3 $PROJECT_ROOT/scripts/initial_pose_tf.py"
+    "ros2 run fishbot_navigation2 initial_pose_tf.py"
 printf -v expected_scan_level '%q' \
-    "python3 $PROJECT_ROOT/scripts/scan_level_tf.py"
+    "ros2 run fishbot_navigation2 scan_level_tf.py"
 assert_log_contains "$expected_navigation"
-assert_log_contains 'python3\ keep_zero.py'
+assert_log_contains 'ros2\ run\ fishbot_navigation2\ keep_zero.py'
 assert_log_contains "$expected_initial_pose"
 assert_log_contains "$expected_scan_level"
 assert_log_contains 'gnome-terminal --window --title=MPPI\ Navigation\ +\ TF'
@@ -101,23 +101,21 @@ assert_log_contains 'gnome-terminal --window --title=MPPI\ Navigation\ +\ TF'
 : > "$CALL_LOG"
 
 mkdir -p "$SPACED_ROOT/scripts"
-ln -s "$PROJECT_ROOT/scripts/start_navigation_with_tf.sh" \
-    "$SPACED_ROOT/scripts/start_navigation_with_tf.sh"
+ln -s "$PROJECT_ROOT/scripts/navigation.sh" \
+    "$SPACED_ROOT/scripts/navigation.sh"
 
 FAKE_CALL_LOG="$CALL_LOG" PATH="$FAKE_BIN:$PATH" \
-    bash "$SPACED_ROOT/scripts/start_navigation_with_tf.sh" > /dev/null
+    bash "$SPACED_ROOT/scripts/navigation.sh" start 2d > /dev/null
 
 printf -v quoted_spaced_root '%q' "$SPACED_ROOT"
 printf -v expected_spaced_cd '%q' "cd $quoted_spaced_root"
-printf -v expected_spaced_tf '%q' \
-    "python3 $quoted_spaced_root/scripts/initial_pose_tf.py"
 assert_log_contains "tmux send-keys -t mppi_nav_with_tf:0.0 $expected_spaced_cd C-m"
-assert_log_contains "$expected_spaced_tf"
+assert_log_contains "$expected_initial_pose"
 
 : > "$CALL_LOG"
 
 FAKE_CALL_LOG="$CALL_LOG" FAKE_TMUX_HAS_SESSION_EXIT=0 PATH="$FAKE_BIN:$PATH" \
-    bash "$PROJECT_ROOT/scripts/stop_navigation_with_tf.sh" > /dev/null
+    bash "$PROJECT_ROOT/scripts/navigation.sh" stop 2d > /dev/null
 
 assert_log_count 4 'tmux send-keys -t %'
 assert_log_contains 'tmux kill-session -t mppi_nav_with_tf'
@@ -126,13 +124,13 @@ assert_log_contains 'tmux kill-session -t mppi_nav_with_tf'
 
 FAKE_CALL_LOG="$CALL_LOG" FAKE_TMUX_HAS_SESSION_EXIT=0 \
     FAKE_TMUX_SEND_KEYS_EXIT=1 PATH="$FAKE_BIN:$PATH" \
-    bash "$PROJECT_ROOT/scripts/stop_navigation_with_tf.sh" > /dev/null
+    bash "$PROJECT_ROOT/scripts/navigation.sh" stop 2d > /dev/null
 
 assert_log_contains 'tmux kill-session -t mppi_nav_with_tf'
 
 if close_output=$(FAKE_CALL_LOG="$CALL_LOG" FAKE_TMUX_HAS_SESSION_EXIT=0 \
     FAKE_TMUX_KILL_SESSION_EXIT=1 PATH="$FAKE_BIN:$PATH" \
-    bash "$PROJECT_ROOT/scripts/stop_navigation_with_tf.sh" 2>&1); then
+    bash "$PROJECT_ROOT/scripts/navigation.sh" stop 2d 2>&1); then
     printf 'FAIL: stop script reported success while the session remained\n' >&2
     exit 1
 fi

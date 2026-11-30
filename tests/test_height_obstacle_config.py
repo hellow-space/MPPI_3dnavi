@@ -40,16 +40,6 @@ def main() -> None:
     assert local["height_obstacle_layer"]["publish_height_difference"] is True
     assert global_["height_obstacle_layer"]["publish_height_difference"] is False
 
-    start_script = (ROOT / "scripts/start_navigation_height_obstacle.sh").read_text(
-        encoding="utf-8"
-    )
-    stop_script = (ROOT / "scripts/stop_navigation_height_obstacle.sh").read_text(
-        encoding="utf-8"
-    )
-    assert "mppi_nav_height_obstacle" in start_script
-    assert "nav2_params_height_obstacle.yaml" in start_script
-    assert "mppi_nav_height_obstacle" in stop_script
-
 
 if __name__ == "__main__":
     main()

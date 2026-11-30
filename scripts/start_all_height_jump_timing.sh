@@ -32,20 +32,14 @@ for dependency in gnome-terminal tmux docker; do
     command -v "$dependency" >/dev/null || { echo "缺少命令：$dependency" >&2; exit 1; }
 done
 for file in /opt/ros/humble/setup.bash "$PROJECT_ROOT/install/setup.bash" \
-    "$DIAG_PREFIX/share/fast_livo/launch/nav_test.py" "$PROJECT_ROOT/scripts/start_navigation_height_jump.sh"; do
+    "$DIAG_PREFIX/share/fast_livo/launch/nav_test.py" \
+    "$PROJECT_ROOT/scripts/lib/navigation_session.bash"; do
     [[ -r $file ]] || { echo "找不到或无法读取：$file" >&2; exit 1; }
 done
 
-run() {
-    if "$DRY_RUN"; then
-        printf '[预览] '
-        printf '%q ' "$@"
-        printf '\n'
-    else
-        "$@"
-    fi
-}
+source "$PROJECT_ROOT/scripts/lib/height_stack_common.bash" || exit 1
 
+source "$PROJECT_ROOT/scripts/lib/navigation_session.bash"
 cd "$PROJECT_ROOT"
 # ROS 的 setup 脚本可能引用未定义变量，因此本脚本不启用 set -u。
 run source /opt/ros/humble/setup.bash
@@ -122,29 +116,14 @@ run tmux respawn-pane -k -t "$SESSION:0.2" "$PCL_COMMAND"
 run gnome-terminal --window --title='LIVO TIMING' -- bash -c "tmux attach-session -t $SESSION"
 run sleep "$LIVO_WAIT_SECONDS"
 
-echo '[2/3] 启动高程图（独立 Elevation Map 窗口）'
-run bash -c 'docker start elevation_env >/dev/null'
-ELEVATION_COMMAND=$(cat <<'COMMAND'
-# 直接让 Docker 客户端接管终端；停止容器后进程退出，窗口随之关闭。
-exec docker exec -it elevation_env bash -lc '
-cd /root/elevation_map &&
-source /opt/ros/humble/setup.bash &&
-source install/setup.bash &&
-export ROS_DOMAIN_ID=42 &&
-export RMW_IMPLEMENTATION=rmw_cyclonedds_cpp &&
-exec ros2 launch elevation_mapping_cupy raw_elevation.launch.py
-'
-COMMAND
-)
-run gnome-terminal --window --title='Elevation Map' -- bash -c "$ELEVATION_COMMAND"
-run sleep "$ELEVATION_WAIT_SECONDS"
+start_elevation
 
 if ! "$DRY_RUN"; then
     tmux set-environment -g ROS_DOMAIN_ID "$ROS_DOMAIN_ID"
     tmux set-environment -g RMW_IMPLEMENTATION "$RMW_IMPLEMENTATION"
 fi
 echo '[3/3] 启动 HeightJump 导航（独立导航窗口）'
-run bash -c 'cd /home/nvidia/MPPI_3dnavi && ./scripts/start_navigation_height_jump.sh'
+run start_navigation_session height_jump "$PROJECT_ROOT"
 
 if "$DRY_RUN"; then
     echo '预览结束：未启动雷达、容器或导航。'

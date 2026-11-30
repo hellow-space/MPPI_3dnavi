@@ -47,10 +47,10 @@ tmux split-window -h -t "$SESSION:0.0"
 tmux select-pane -t "$SESSION:0.1" -T "keep_zero"
 
 tmux send-keys -t "$SESSION:0.1" \
-'cd /home/nvidia/MPPI_3dnavi/src' C-m
+'cd /home/nvidia/MPPI_3dnavi' C-m
 
 tmux send-keys -t "$SESSION:0.1" \
-'python3 keep_zero.py' C-m
+'source install/setup.bash && ros2 run fishbot_navigation2 keep_zero.py' C-m
 
 # ------------------------------------------------------------
 # 5. 左右均分

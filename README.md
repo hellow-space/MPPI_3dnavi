@@ -59,6 +59,25 @@ ros2 pkg prefix height_jump_mppi_critic
 
 订阅采用 best-effort、volatile、depth 1，可连接常见 best-effort 或 reliable 持续发布者；不依赖 latched 历史消息。话题存在但收不到时，应检查实际消息类型、发布者 QoS、ROS_DOMAIN_ID 和 controller 的执行器。
 
+## 导航启停
+
+首次使用或更新导航节点后，在仓库根目录构建导航包：
+
+```bash
+source /opt/ros/humble/setup.bash
+colcon build --symlink-install --packages-select fishbot_navigation2
+```
+
+从仓库根目录选择一行执行。前三种模式依次启动雷达与定位、高程图和导航，启停命令均支持 `--dry-run`。2D 和手绘模式用于雷达与定位已经运行的场景。
+
+| 模式 | 启动 | 停止 |
+|---|---|---|
+| HeightJump | `./scripts/start_all_height_jump.sh` | `./scripts/stop_all_height_jump.sh` |
+| HeightObstacle | `./scripts/start_all_height_obstacle.sh` | `./scripts/stop_all_height_obstacle.sh` |
+| HeightJump 计时版 | `./scripts/start_all_height_jump_timing.sh` | `./scripts/stop_all_height_jump_timing.sh` |
+| 2D 导航 | `./scripts/navigation.sh start 2d` | `./scripts/navigation.sh stop 2d` |
+| 手绘路径 | `./scripts/navigation.sh start draw` | `./scripts/navigation.sh stop draw` |
+
 ## 导航速度输出
 
 仓库内普通导航、HeightJump、HeightObstacle 和手绘路径脚本共用以下链路：
@@ -71,7 +90,7 @@ MPPI / 恢复行为 → /command/cmd_twist → velocity_smoother
 `keep_zero` 是 `/cmd_vel` 的唯一发布者，立即转发有效的平滑速度。
 启动超过 0.3 秒仍无输入，或有效输入中断超过 0.3 秒时，以 20 Hz 持续补零；使用单调时钟和深度为 1
 的收发队列，NaN/Inf 输入不会转发或延长超时。一次只运行一套导航启动脚本。
-两个 launch 入口单独运行时，需另启 `python3 src/keep_zero.py` 才有最终速度输出。
+两个 launch 入口单独运行时，需另启 `ros2 run fishbot_navigation2 keep_zero.py` 才有最终速度输出。
 
 平滑器的原始输入超时仍为 0.3 秒，超时后按配置的减速度逐步归零，
 并非 0.3 秒内已经停车。底盘应保留自身通信超时停车，以覆盖 `keep_zero`

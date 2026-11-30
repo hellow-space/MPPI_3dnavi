@@ -206,6 +206,20 @@ def run_elevation_replay():
 
 
 class NavigationRecordingProfilesTest(unittest.TestCase):
+    def test_baseline_entry_points_keep_their_topics_and_output_directories(self):
+        compact = PROJECT_ROOT / "scripts/archive/rosbag/record_nav_baseline.sh"
+        status = "/navigate_to_pose/_action/status"
+        for script, output_root, topics in (
+            (compact, PROJECT_ROOT / "rosbag_recording", BASE_NAV_TOPICS - {"/map"}),
+            (BASELINE_RECORD, TOOLKIT_ROOT, BASE_NAV_TOPICS | {LOCAL_COSTMAP, GLOBAL_COSTMAP, status}),
+        ):
+            with self.subTest(script=script):
+                result, args = run_record_script(script, [status])
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(args[0], "--output")
+                self.assertEqual(Path(args[1]).parent, output_root / "bags/nav_baseline")
+                self.assertCountEqual(args[2:], topics)
+
     def test_2d_recording_captures_complete_local_and_global_costmaps(self):
         result, args = run_record_script(BASELINE_RECORD, [])
 

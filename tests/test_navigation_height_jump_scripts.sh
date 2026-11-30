@@ -3,6 +3,21 @@
 set -euo pipefail
 
 PROJECT_ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+# 直接验证全栈入口使用的导航步骤，避免启动雷达和 Docker。
+start_navigation() {
+    bash -euo pipefail -c '
+        source "$1"
+        start_navigation_session height_jump "$2"
+    ' bash "$PROJECT_ROOT/scripts/lib/navigation_session.bash" "$1"
+}
+
+stop_navigation() {
+    bash -euo pipefail -c '
+        source "$1"
+        stop_navigation_session height_jump
+    ' bash "$PROJECT_ROOT/scripts/lib/navigation_session.bash"
+}
+
 FAKE_BIN=$(mktemp -d)
 CALL_LOG=$(mktemp)
 SPACED_ROOT=$(mktemp -d "/tmp/mppi height jump test.XXXXXX")
@@ -92,43 +107,38 @@ assert_log_count() {
 }
 
 FAKE_CALL_LOG="$CALL_LOG" PATH="$FAKE_BIN:$PATH" \
-    bash "$PROJECT_ROOT/scripts/start_navigation_height_jump.sh" > /dev/null
+    start_navigation "$PROJECT_ROOT" > /dev/null
 
 assert_log_contains 'tmux new-session -d -s mppi_nav_height_jump -n main'
 assert_log_count 2 'tmux split-window'
 printf -v expected_navigation '%q' \
     "ros2 launch fishbot_navigation2 navigation2.launch.py params_file:=$PROJECT_ROOT/src/fishbot_navigation2/config/nav2_params_height_jump.yaml"
+printf -v expected_guard '%q' "source install/setup.bash && ros2 run fishbot_navigation2 keep_zero.py"
 printf -v expected_initial_pose '%q' \
-    "python3 $PROJECT_ROOT/scripts/initial_pose_tf.py"
+    "source install/setup.bash && ros2 run fishbot_navigation2 initial_pose_tf.py"
 assert_log_contains \
     "tmux send-keys -t mppi_nav_height_jump:0.0 $expected_navigation C-m"
 assert_log_contains \
-    'tmux send-keys -t mppi_nav_height_jump:0.1 python3\ keep_zero.py C-m'
+    "tmux send-keys -t mppi_nav_height_jump:0.1 $expected_guard C-m"
 assert_log_contains \
     "tmux send-keys -t mppi_nav_height_jump:0.2 $expected_initial_pose C-m"
 assert_log_contains 'gnome-terminal --window --title=MPPI\ Navigation\ HeightJump'
 
 : > "$CALL_LOG"
 
-mkdir -p "$SPACED_ROOT/scripts"
-ln -s "$PROJECT_ROOT/scripts/start_navigation_height_jump.sh" \
-    "$SPACED_ROOT/scripts/start_navigation_height_jump.sh"
-
 FAKE_CALL_LOG="$CALL_LOG" PATH="$FAKE_BIN:$PATH" \
-    bash "$SPACED_ROOT/scripts/start_navigation_height_jump.sh" > /dev/null
+    start_navigation "$SPACED_ROOT" > /dev/null
 
 printf -v quoted_spaced_root '%q' "$SPACED_ROOT"
 printf -v expected_spaced_cd '%q' "cd $quoted_spaced_root"
-printf -v expected_spaced_tf '%q' \
-    "python3 $quoted_spaced_root/scripts/initial_pose_tf.py"
 assert_log_contains \
     "tmux send-keys -t mppi_nav_height_jump:0.0 $expected_spaced_cd C-m"
-assert_log_contains "$expected_spaced_tf"
+assert_log_contains "$expected_initial_pose"
 
 : > "$CALL_LOG"
 
 FAKE_CALL_LOG="$CALL_LOG" FAKE_TMUX_HAS_SESSION_EXIT=0 PATH="$FAKE_BIN:$PATH" \
-    bash "$PROJECT_ROOT/scripts/start_navigation_height_jump.sh" > /dev/null
+    start_navigation "$PROJECT_ROOT" > /dev/null
 
 assert_log_contains \
     'tmux list-panes -s -t mppi_nav_height_jump -F \#\{pane_id\}'
@@ -142,7 +152,7 @@ assert_log_contains 'tmux new-session -d -s mppi_nav_height_jump -n main'
 start_failure_output=$(mktemp)
 if FAKE_CALL_LOG="$CALL_LOG" FAKE_TMUX_HAS_SESSION_EXIT=0 \
     FAKE_TMUX_KILL_SESSION_EXIT=1 PATH="$FAKE_BIN:$PATH" \
-    bash "$PROJECT_ROOT/scripts/start_navigation_height_jump.sh" \
+    start_navigation "$PROJECT_ROOT" \
         > /dev/null 2> "$start_failure_output"; then
     printf 'FAIL: repeated start should fail when the old session cannot be closed\n' >&2
     exit 1
@@ -158,7 +168,7 @@ assert_log_not_contains 'tmux new-session'
 : > "$CALL_LOG"
 
 FAKE_CALL_LOG="$CALL_LOG" FAKE_TMUX_HAS_SESSION_EXIT=0 PATH="$FAKE_BIN:$PATH" \
-    bash "$PROJECT_ROOT/scripts/stop_navigation_height_jump.sh" > /dev/null
+    stop_navigation > /dev/null
 
 assert_log_contains \
     'tmux list-panes -s -t mppi_nav_height_jump -F \#\{pane_id\}'
@@ -169,7 +179,7 @@ assert_log_contains 'tmux kill-session -t mppi_nav_height_jump'
 
 FAKE_CALL_LOG="$CALL_LOG" FAKE_TMUX_HAS_SESSION_EXIT=0 \
     FAKE_TMUX_SEND_KEYS_EXIT=1 PATH="$FAKE_BIN:$PATH" \
-    bash "$PROJECT_ROOT/scripts/stop_navigation_height_jump.sh" > /dev/null
+    stop_navigation > /dev/null
 
 assert_log_contains 'tmux kill-session -t mppi_nav_height_jump'
 
@@ -177,7 +187,7 @@ assert_log_contains 'tmux kill-session -t mppi_nav_height_jump'
 
 stop_output=$(mktemp)
 FAKE_CALL_LOG="$CALL_LOG" PATH="$FAKE_BIN:$PATH" \
-    bash "$PROJECT_ROOT/scripts/stop_navigation_height_jump.sh" > "$stop_output"
+    stop_navigation > "$stop_output"
 
 if ! grep -Fq -- '当前没有运行' "$stop_output"; then
     printf 'FAIL: stopping an absent session should report that it is not running\n' >&2

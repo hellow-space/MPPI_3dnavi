@@ -22,26 +22,26 @@ def rot_to_quat(R):
     if tr > 0:
         S = math.sqrt(tr + 1.0) * 2
         w = 0.25 * S
-        x = (R[2,1] - R[1,2]) / S
-        y = (R[0,2] - R[2,0]) / S
-        z = (R[1,0] - R[0,1]) / S
-    elif R[0,0] > R[1,1] and R[0,0] > R[2,2]:
-        S = math.sqrt(1.0 + R[0,0] - R[1,1] - R[2,2]) * 2
-        w = (R[2,1] - R[1,2]) / S
+        x = (R[2, 1] - R[1, 2]) / S
+        y = (R[0, 2] - R[2, 0]) / S
+        z = (R[1, 0] - R[0, 1]) / S
+    elif R[0, 0] > R[1, 1] and R[0, 0] > R[2, 2]:
+        S = math.sqrt(1.0 + R[0, 0] - R[1, 1] - R[2, 2]) * 2
+        w = (R[2, 1] - R[1, 2]) / S
         x = 0.25 * S
-        y = (R[0,1] + R[1,0]) / S
-        z = (R[0,2] + R[2,0]) / S
-    elif R[1,1] > R[2,2]:
-        S = math.sqrt(1.0 + R[1,1] - R[0,0] - R[2,2]) * 2
-        w = (R[0,2] - R[2,0]) / S
-        x = (R[0,1] + R[1,0]) / S
+        y = (R[0, 1] + R[1, 0]) / S
+        z = (R[0, 2] + R[2, 0]) / S
+    elif R[1, 1] > R[2, 2]:
+        S = math.sqrt(1.0 + R[1, 1] - R[0, 0] - R[2, 2]) * 2
+        w = (R[0, 2] - R[2, 0]) / S
+        x = (R[0, 1] + R[1, 0]) / S
         y = 0.25 * S
-        z = (R[1,2] + R[2,1]) / S
+        z = (R[1, 2] + R[2, 1]) / S
     else:
-        S = math.sqrt(1.0 + R[2,2] - R[0,0] - R[1,1]) * 2
-        w = (R[1,0] - R[0,1]) / S
-        x = (R[0,2] + R[2,0]) / S
-        y = (R[1,2] + R[2,1]) / S
+        S = math.sqrt(1.0 + R[2, 2] - R[0, 0] - R[1, 1]) * 2
+        w = (R[1, 0] - R[0, 1]) / S
+        x = (R[0, 2] + R[2, 0]) / S
+        y = (R[1, 2] + R[2, 1]) / S
         z = 0.25 * S
 
     return x, y, z, w
@@ -122,12 +122,14 @@ class InitialPoseTF(Node):
         self.imu_samples.clear()
         self.last_imu_stamp_ns = 0
         self.imu_rejection_reason = 'waiting for new stationary IMU samples'
-        self.get_logger().warning(f'Alignment reset: {reason}; stop navigation and initialize again')
+        self.get_logger().warning(
+            f'Alignment reset: {reason}; stop navigation and initialize again')
 
     def reset_callback(self, request, response):
         self.reset_alignment('explicit reset requested')
         response.success = True
-        response.message = 'Alignment cleared; wait for fresh stationary data and send initial pose again'
+        response.message = (
+            'Alignment cleared; wait for fresh stationary data and send initial pose again')
         return response
 
     def check_clock(self):
@@ -166,7 +168,8 @@ class InitialPoseTF(Node):
             self.imu_samples.clear()
             self.imu_rejection_reason = 'raw IMU contains non-finite values'
             return
-        self.imu_samples.append(ImuSample(stamp, msg.header.frame_id, acceleration, angular_velocity))
+        self.imu_samples.append(
+            ImuSample(stamp, msg.header.frame_id, acceleration, angular_velocity))
         self.last_imu_stamp_ns = stamp
         self.imu_rejection_reason = ''
 
@@ -191,7 +194,8 @@ class InitialPoseTF(Node):
             self.odom_frame, samples[-1].frame, reference))
         # Check translation and attitude throughout the same stationary window.
         for index in np.linspace(0, len(samples)-1, 5, dtype=int):
-            stamp = Time(nanoseconds=samples[index].stamp_ns, clock_type=self.get_clock().clock_type)
+            stamp = Time(
+                nanoseconds=samples[index].stamp_ns, clock_type=self.get_clock().clock_type)
             earlier = tf_to_matrix(self.tf_buffer.lookup_transform(
                 self.odom_frame, self.base_frame, stamp))
             if np.linalg.norm(earlier[:3, 3]-camera_base[:3, 3]) > self.max_translation:
@@ -207,9 +211,11 @@ class InitialPoseTF(Node):
         try:
             now = self.get_clock().now().nanoseconds
             if msg.header.frame_id != self.map_frame:
-                raise ValueError(f'initial pose frame must be {self.map_frame}, got {msg.header.frame_id!r}')
+                raise ValueError(
+                    f'initial pose frame must be {self.map_frame}, got {msg.header.frame_id!r}')
             age = now-self.stamp_ns(msg.header.stamp)
-            if self.stamp_ns(msg.header.stamp) <= 0 or not 0 <= age <= self.initial_pose_max_age*1e9:
+            if (self.stamp_ns(msg.header.stamp) <= 0 or
+                    not 0 <= age <= self.initial_pose_max_age*1e9):
                 raise ValueError('initial pose timestamp is stale, future or invalid')
             p, q = msg.pose.pose.position, msg.pose.pose.orientation
             if not np.all(np.isfinite([p.x, p.y, p.z])):
@@ -246,9 +252,9 @@ class InitialPoseTF(Node):
         tf.header.frame_id = self.map_frame
         tf.child_frame_id = self.odom_frame
 
-        tf.transform.translation.x = float(T[0,3])
-        tf.transform.translation.y = float(T[1,3])
-        tf.transform.translation.z = float(T[2,3])
+        tf.transform.translation.x = float(T[0, 3])
+        tf.transform.translation.y = float(T[1, 3])
+        tf.transform.translation.z = float(T[2, 3])
 
         tf.transform.rotation.x = qx
         tf.transform.rotation.y = qy

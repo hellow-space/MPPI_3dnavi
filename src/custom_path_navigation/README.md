@@ -10,10 +10,10 @@
 source /opt/ros/humble/setup.bash
 colcon build --packages-select custom_path_navigation fishbot_navigation2
 source install/setup.bash
-./scripts/start_navigation_draw_path.sh
+./scripts/navigation.sh start draw
 # 可选：config 目录中已存在的 Nav2 YAML basename
-./scripts/start_navigation_draw_path.sh nav2_params_height_jump.yaml
-./scripts/stop_navigation_draw_path.sh
+./scripts/navigation.sh start draw nav2_params_height_jump.yaml
+./scripts/navigation.sh stop draw
 ```
 
 脚本需要 `tmux` 和 `gnome-terminal`。默认参数为 `src/fishbot_navigation2/config/nav2_params_height_obstacle.yaml`；只接受该目录内已存在的 `.yaml` 文件名，不接受完整路径、目录或含 `..` 的名称。新会话名为 `mppi_nav_draw_path`，三个窗格分别运行导航（含 RViz/executor）、`keep_zero.py` 和 `initial_pose_tf.py`。重复启动先对旧会话各窗格发送 Ctrl-C 并关闭旧会话；关闭失败会中止新启动。停止脚本可重复运行。
@@ -27,7 +27,7 @@ ros2 launch fishbot_navigation2 navigation_draw_path.launch.py \
   use_sim_time:=false
 ```
 
-launch 还提供 `map` 参数，默认地图与现有导航相同。Nav2 的原始速度进入 `/command/cmd_twist`，由 `velocity_smoother` 平滑后发布到 `/command/cmd_twist_smoothed`。集成脚本启动的 `keep_zero.py` 仅转发平滑后的速度，并独占最终 `/cmd_vel`；超过 0.3 秒没有有效输入时，以 20 Hz 持续补零。自定义工具与 executor 自身不发布速度或零速度。直接运行 launch 时，也需要运行 `python3 src/keep_zero.py` 才有最终速度输出。
+launch 还提供 `map` 参数，默认地图与现有导航相同。Nav2 的原始速度进入 `/command/cmd_twist`，由 `velocity_smoother` 平滑后发布到 `/command/cmd_twist_smoothed`。集成脚本启动的 `keep_zero.py` 仅转发平滑后的速度，并独占最终 `/cmd_vel`；超过 0.3 秒没有有效输入时，以 20 Hz 持续补零。自定义工具与 executor 自身不发布速度或零速度。直接运行 launch 时，也需要运行 `ros2 run fishbot_navigation2 keep_zero.py` 才有最终速度输出。
 
 ## RViz 操作
 

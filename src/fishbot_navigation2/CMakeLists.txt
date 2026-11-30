@@ -27,5 +27,14 @@ install(DIRECTORY launch maps config rviz urdf
   DESTINATION share/${PROJECT_NAME}
 )
 
+install(PROGRAMS
+  nodes/keep_zero.py
+  nodes/initial_pose_tf.py
+  nodes/scan_level_tf.py
+  DESTINATION lib/${PROJECT_NAME}
+)
+install(FILES nodes/initial_pose_alignment.py
+  DESTINATION lib/${PROJECT_NAME}
+)
 
 ament_package()
