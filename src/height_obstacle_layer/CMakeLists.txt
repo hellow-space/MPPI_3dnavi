@@ -6,6 +6,7 @@ set(dependencies
   grid_map_core
   grid_map_msgs
   grid_map_ros
+  nav2_core
   nav2_costmap_2d
   nav2_util
   pluginlib
@@ -15,7 +16,9 @@ foreach(dependency IN LISTS dependencies)
   find_package(${dependency} REQUIRED)
 endforeach()
 
-add_library(${PROJECT_NAME} SHARED src/height_obstacle_layer.cpp)
+add_library(${PROJECT_NAME} SHARED
+  src/height_obstacle_layer.cpp
+  src/anti_patrol_progress_checker.cpp)
 target_compile_features(${PROJECT_NAME} PUBLIC cxx_std_17)
 target_include_directories(${PROJECT_NAME} PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
@@ -24,13 +27,14 @@ target_compile_options(${PROJECT_NAME} PRIVATE -Wall -Wextra -Wpedantic -fno-fas
 ament_target_dependencies(${PROJECT_NAME} ${dependencies})
 
 pluginlib_export_plugin_description_file(nav2_costmap_2d plugins.xml)
+pluginlib_export_plugin_description_file(nav2_core progress_checker_plugins.xml)
 
 install(TARGETS ${PROJECT_NAME} EXPORT export_${PROJECT_NAME}
   ARCHIVE DESTINATION lib
   LIBRARY DESTINATION lib
   RUNTIME DESTINATION bin)
 install(DIRECTORY include/ DESTINATION include)
-install(FILES plugins.xml README.md DESTINATION share/${PROJECT_NAME})
+install(FILES plugins.xml progress_checker_plugins.xml README.md DESTINATION share/${PROJECT_NAME})
 
 ament_export_targets(export_${PROJECT_NAME} HAS_LIBRARY_TARGET)
 ament_export_dependencies(${dependencies})
@@ -54,6 +58,12 @@ if(BUILD_TESTING)
   target_compile_options(test_layer PRIVATE -fno-fast-math)
   target_link_libraries(test_layer ${PROJECT_NAME})
   ament_target_dependencies(test_layer ${dependencies} tf2_ros)
+
+  ament_add_gtest(test_progress_checker test/test_progress_checker.cpp TIMEOUT 30)
+  target_compile_features(test_progress_checker PRIVATE cxx_std_17)
+  target_compile_options(test_progress_checker PRIVATE -fno-fast-math)
+  target_link_libraries(test_progress_checker ${PROJECT_NAME})
+  ament_target_dependencies(test_progress_checker ${dependencies})
 endif()
 
 ament_package()

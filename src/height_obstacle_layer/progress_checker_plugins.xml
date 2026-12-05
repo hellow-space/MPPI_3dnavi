@@ -1,0 +1,10 @@
+<library path="height_obstacle_layer">
+  <class
+    name="height_obstacle_layer::AntiPatrolProgressChecker"
+    type="height_obstacle_layer::AntiPatrolProgressChecker"
+    base_class_type="nav2_core::ProgressChecker">
+    <description>
+      Nav2 ProgressChecker with local stall detection and anti-patrol visited-space novelty guard.
+    </description>
+  </class>
+</library>

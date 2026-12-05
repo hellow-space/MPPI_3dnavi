@@ -63,6 +63,14 @@ def main() -> None:
     assert global_["height_obstacle_layer"]["unknown_cluster_min_neighbors"] == 0
     assert local["height_obstacle_layer"]["publish_height_difference"] is True
     assert global_["height_obstacle_layer"]["publish_height_difference"] is False
+    # Progress checker must guard against both stationary stall and cliff-edge patrolling
+    progress = params["controller_server"]["ros__parameters"]["progress_checker"]
+    assert progress["plugin"] == "height_obstacle_layer::AntiPatrolProgressChecker"
+    assert progress["required_movement_radius"] == 0.25
+    assert progress["movement_time_allowance"] == 6.0
+    assert 0.4 <= progress["novelty_radius"] <= 0.8
+    assert 6.0 <= progress["patrol_time_allowance"] <= 12.0
+
     # Behavior server only loads stationary wait so all motion goes through MPPI
     assert params["behavior_server"]["ros__parameters"]["behavior_plugins"] == ["wait"]
 
