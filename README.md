@@ -61,12 +61,18 @@ ros2 pkg prefix height_jump_mppi_critic
 
 ## 导航启停
 
-首次使用或更新导航节点后，在仓库根目录构建导航包：
+首次使用或更新导航节点 / 高程障碍层后，在仓库根目录构建导航与插件包：
 
 ```bash
 source /opt/ros/humble/setup.bash
-colcon build --symlink-install --packages-select fishbot_navigation2
+CMAKE_BUILD_PARALLEL_LEVEL=2 colcon build --symlink-install \
+  --packages-select height_obstacle_layer fishbot_navigation2 \
+  --cmake-args -DCMAKE_BUILD_TYPE=Release
 ```
+
+`HeightObstacle` 默认使用共享极简安全行为树（`config/bt/navigate_to_pose_simple_safe.xml` 与
+`config/bt/navigate_through_poses_simple_safe.xml`），`behavior_server` 仅加载静止 `wait`，
+并在 `local_costmap` 启用栅格化与连续未知区判障（`unknown_cluster_min_neighbors: 5`、固定 `0.65 m` 起步盲区豁免）。
 
 从仓库根目录选择一行执行。前三种模式依次启动雷达与定位、高程图和导航，启停命令均支持 `--dry-run`。2D 和手绘模式用于雷达与定位已经运行的场景。
 

@@ -16,16 +16,36 @@ def main() -> None:
     critics = controller["critics"]
     assert "CostCritic" in critics
     assert "HeightJumpCritic" in critics
+    assert "PathAngleCritic" in critics
     assert critics.index("CostCritic") < critics.index("HeightJumpCritic")
     assert controller["CostCritic"]["consider_footprint"] is True
     assert controller["CostCritic"]["collision_cost"] == 1_000_000.0
     assert controller["CostCritic"]["inflation_layer_name"] == "inflation_layer"
     assert controller["HeightJumpCritic"]["enabled"] is True
 
+    # Velocity smoother limits must align with MPPI limits
+    smoother = params["velocity_smoother"]["ros__parameters"]
+    assert smoother["max_velocity"][0] == controller["vx_max"]
+    assert smoother["min_velocity"][0] == controller["vx_min"]
+    assert smoother["max_velocity"][2] == controller["wz_max"]
+
+    # Shared simple-safe Behavior Trees must exist and exclude blind Spin/BackUp
+    bt_params = params["bt_navigator"]["ros__parameters"]
+    for key in ("default_nav_to_pose_bt_xml", "default_nav_through_poses_bt_xml"):
+        rel = bt_params[key]
+        bt_path = ROOT / "src/fishbot_navigation2" / rel
+        assert bt_path.is_file(), f"Missing BT XML: {bt_path}"
+        xml_text = bt_path.read_text(encoding="utf-8")
+        assert "<Spin" not in xml_text
+        assert "<BackUp" not in xml_text
+
     local = params["local_costmap"]["local_costmap"]["ros__parameters"]
     global_ = params["global_costmap"]["global_costmap"]["ros__parameters"]
     assert local["plugins"] == ["height_obstacle_layer", "inflation_layer"]
     assert global_["plugins"] == ["static_layer", "height_obstacle_layer", "inflation_layer"]
+    # Inflation radius must exceed 1.2x0.9m footprint circumscribed radius (0.75m)
+    assert local["inflation_layer"]["inflation_radius"] > 0.75
+    assert global_["inflation_layer"]["inflation_radius"] > 0.75
 
     for costmap in (local, global_):
         layer = costmap["height_obstacle_layer"]
@@ -36,9 +56,15 @@ def main() -> None:
         assert layer["max_height_jump"] == 0.30
         assert layer["map_timeout"] == 1.0
         assert layer["unknown_as_obstacle"] is False
+        assert layer["rasterize_obstacle_cells"] is True
 
+    assert local["height_obstacle_layer"]["unknown_cluster_min_neighbors"] == 5
+    assert 0.0 < local["height_obstacle_layer"]["startup_unknown_ignore_radius"] <= 0.70
+    assert global_["height_obstacle_layer"]["unknown_cluster_min_neighbors"] == 0
     assert local["height_obstacle_layer"]["publish_height_difference"] is True
     assert global_["height_obstacle_layer"]["publish_height_difference"] is False
+    # Behavior server only loads stationary wait so all motion goes through MPPI
+    assert params["behavior_server"]["ros__parameters"]["behavior_plugins"] == ["wait"]
 
 
 if __name__ == "__main__":

@@ -51,11 +51,13 @@ private:
   {
     double x{0.0};
     double y{0.0};
+    double half_extent{0.0};
   };
 
   struct Snapshot
   {
     std::vector<Point> obstacles;
+    std::vector<Point> unknown_obstacles;
     Bounds obstacle_bounds;
     int64_t stamp_ns{0};
     std::chrono::steady_clock::time_point received;
@@ -63,6 +65,9 @@ private:
 
   void mapCallback(grid_map_msgs::msg::GridMap::ConstSharedPtr message);
   bool isFresh(const Snapshot & snapshot, int64_t now_ns) const;
+  bool isExemptStartupUnknown(double x, double y) const;
+  void markPoint(const Point & obstacle, int bounded_min_i, int bounded_min_j,
+    int bounded_max_i, int bounded_max_j);
 
   std::string map_topic_;
   std::string elevation_layer_;
@@ -71,6 +76,10 @@ private:
   float max_height_jump_{0.30F};
   double map_timeout_{1.0};
   bool unknown_as_obstacle_{false};
+  int unknown_cluster_min_neighbors_{0};
+  double unknown_cluster_max_range_{0.0};
+  double startup_unknown_ignore_radius_{0.0};
+  bool rasterize_obstacle_cells_{false};
   bool publish_height_difference_{false};
 
   rclcpp::Subscription<grid_map_msgs::msg::GridMap>::SharedPtr subscription_;
@@ -82,6 +91,14 @@ private:
   std::shared_ptr<const Snapshot> cycle_snapshot_;
   Bounds dirty_bounds_;
   bool latest_input_valid_{false};
+  bool force_bounds_update_{false};
+  bool was_stale_{true};
+  bool startup_captured_{false};
+  double startup_x_{0.0};
+  double startup_y_{0.0};
+  bool has_robot_pose_{false};
+  double last_robot_x_{0.0};
+  double last_robot_y_{0.0};
 };
 
 }  // namespace height_obstacle_layer

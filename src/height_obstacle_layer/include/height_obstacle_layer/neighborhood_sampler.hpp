@@ -11,6 +11,14 @@
 namespace height_obstacle_layer
 {
 
+struct DetailedNeighborhood
+{
+  std::array<float, 9> heights;
+  int inside_unknown_count{0};
+  bool center_inside_unknown{false};
+  bool has_outside{false};
+};
+
 // Borrows a map that stays alive and keeps its layers/geometry during one scan.
 class NeighborhoodSampler
 {
@@ -23,22 +31,42 @@ public:
     }
   }
 
-  std::array<float, 9> sample(const grid_map::Position & center) const
+  DetailedNeighborhood sampleDetailed(const grid_map::Position & center) const
   {
     static constexpr std::array<std::pair<int, int>, 9> offsets{{
       {-1, -1}, {-1, 0}, {-1, 1}, {0, -1}, {0, 0}, {0, 1}, {1, -1}, {1, 0}, {1, 1}}};
-    std::array<float, 9> values;
-    values.fill(std::numeric_limits<float>::quiet_NaN());
+    DetailedNeighborhood detailed;
+    detailed.heights.fill(std::numeric_limits<float>::quiet_NaN());
     for (size_t i = 0; i < offsets.size(); ++i) {
       const grid_map::Position p(center.x() + offsets[i].first * radius_,
         center.y() + offsets[i].second * radius_);
-      if (!std::isfinite(p.x()) || !std::isfinite(p.y()) || !map_.isInside(p)) {continue;}
+      if (!std::isfinite(p.x()) || !std::isfinite(p.y()) || !map_.isInside(p)) {
+        detailed.has_outside = true;
+        continue;
+      }
       grid_map::Index index;
       if (!map_.getIndex(p, index) || (index < grid_map::Index::Zero()).any() ||
-        (index >= map_.getSize()).any()) {continue;}
-      values[i] = elevation_(index.x(), index.y());
+        (index >= map_.getSize()).any())
+      {
+        detailed.has_outside = true;
+        continue;
+      }
+      const float value = elevation_(index.x(), index.y());
+      if (std::isfinite(value)) {
+        detailed.heights[i] = value;
+      } else {
+        ++detailed.inside_unknown_count;
+        if (i == 4) {
+          detailed.center_inside_unknown = true;
+        }
+      }
     }
-    return values;
+    return detailed;
+  }
+
+  std::array<float, 9> sample(const grid_map::Position & center) const
+  {
+    return sampleDetailed(center).heights;
   }
 
 private:

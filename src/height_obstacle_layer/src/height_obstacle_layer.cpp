@@ -85,6 +85,13 @@ void HeightObstacleLayer::onInitialize()
     readParameter(*this, node, "max_height_jump", 0.30));
   map_timeout_ = readParameter(*this, node, "map_timeout", 1.0);
   unknown_as_obstacle_ = readParameter(*this, node, "unknown_as_obstacle", false);
+  unknown_cluster_min_neighbors_ =
+    readParameter(*this, node, "unknown_cluster_min_neighbors", 0);
+  unknown_cluster_max_range_ =
+    readParameter(*this, node, "unknown_cluster_max_range", 0.0);
+  startup_unknown_ignore_radius_ =
+    readParameter(*this, node, "startup_unknown_ignore_radius", 0.0);
+  rasterize_obstacle_cells_ = readParameter(*this, node, "rasterize_obstacle_cells", false);
   publish_height_difference_ =
     readParameter(*this, node, "publish_height_difference", false);
   height_difference_topic_ = readParameter(
@@ -95,10 +102,14 @@ void HeightObstacleLayer::onInitialize()
     !std::isfinite(jump_radius_) || jump_radius_ <= 0.0 ||
     !std::isfinite(max_height_jump_) || max_height_jump_ <= 0.0F ||
     !std::isfinite(map_timeout_) || map_timeout_ <= 0.0 ||
+    unknown_cluster_min_neighbors_ < 0 || unknown_cluster_min_neighbors_ > 9 ||
+    !std::isfinite(unknown_cluster_max_range_) || unknown_cluster_max_range_ < 0.0 ||
+    !std::isfinite(startup_unknown_ignore_radius_) || startup_unknown_ignore_radius_ < 0.0 ||
     (publish_height_difference_ && height_difference_topic_.empty()))
   {
     throw std::invalid_argument(
-            "HeightObstacleLayer requires a map topic and finite positive radius, threshold and timeout");
+            "HeightObstacleLayer requires a map topic, finite positive radius/threshold/timeout, "
+            "unknown_cluster_min_neighbors in [0, 9], and non-negative unknown range/startup radii");
   }
 
   matchSize();
@@ -117,11 +128,18 @@ void HeightObstacleLayer::onInitialize()
   }
 
   current_ = false;
+  force_bounds_update_ = true;
+  was_stale_ = true;
+  startup_captured_ = false;
   RCLCPP_INFO(
     logger_,
-    "HeightObstacleLayer: topic=%s layer=%s radius=%.3f threshold=%.3f unknown=%s",
+    "HeightObstacleLayer: topic=%s layer=%s radius=%.3f threshold=%.3f unknown=%s "
+    "unknown_cluster_min_neighbors=%d unknown_cluster_max_range=%.2f "
+    "startup_unknown_ignore_radius=%.2f rasterize_obstacle_cells=%s",
     map_topic_.c_str(), elevation_layer_.c_str(), jump_radius_, max_height_jump_,
-    unknown_as_obstacle_ ? "obstacle" : "traversable");
+    unknown_as_obstacle_ ? "obstacle" : "traversable",
+    unknown_cluster_min_neighbors_, unknown_cluster_max_range_,
+    startup_unknown_ignore_radius_, rasterize_obstacle_cells_ ? "true" : "false");
 }
 
 void HeightObstacleLayer::activate()
@@ -145,7 +163,16 @@ void HeightObstacleLayer::reset()
   if (latest_snapshot_) {
     dirty_bounds_.include(latest_snapshot_->obstacle_bounds);
   }
+  force_bounds_update_ = true;
+  was_stale_ = true;
   current_ = false;
+}
+
+bool HeightObstacleLayer::isExemptStartupUnknown(const double x, const double y) const
+{
+  return startup_captured_ && startup_unknown_ignore_radius_ > 0.0 &&
+         std::isfinite(x) && std::isfinite(y) &&
+         std::hypot(x - startup_x_, y - startup_y_) <= startup_unknown_ignore_radius_;
 }
 
 bool HeightObstacleLayer::isFresh(const Snapshot & snapshot, const int64_t now_ns) const
@@ -208,6 +235,7 @@ void HeightObstacleLayer::mapCallback(
   }
 
   const NeighborhoodSampler sampler(elevation_map, elevation_layer_, jump_radius_);
+  const double half_extent = rasterize_obstacle_cells_ ? elevation_map.getResolution() * 0.5 : 0.0;
 
   for (grid_map::GridMapIterator iterator(elevation_map); !iterator.isPastEnd(); ++iterator) {
     grid_map::Position center;
@@ -215,18 +243,27 @@ void HeightObstacleLayer::mapCallback(
       continue;
     }
 
-    const auto samples = sampler.sample(center);
+    const auto detailed = sampler.sampleDetailed(center);
 
-    auto result = classifyNeighborhood(samples, max_height_jump_);
-    if (unknown_as_obstacle_ && !result.has_known_height) {
-      result.is_obstacle = true;
-    }
+    const auto result = classifyNeighborhood(detailed.heights, max_height_jump_);
     if (publish_height_difference_) {
       difference_map.atPosition("height_difference", center) = result.height_difference;
     }
     if (result.is_obstacle) {
-      next->obstacles.push_back({center.x(), center.y()});
-      next->obstacle_bounds.include(center.x(), center.y());
+      next->obstacles.push_back({center.x(), center.y(), half_extent});
+      next->obstacle_bounds.include(center.x() - half_extent, center.y() - half_extent);
+      next->obstacle_bounds.include(center.x() + half_extent, center.y() + half_extent);
+    } else {
+      const bool blocked_all_unknown = unknown_as_obstacle_ && !result.has_known_height;
+      const bool blocked_unknown_cluster =
+        unknown_cluster_min_neighbors_ > 0 &&
+        detailed.center_inside_unknown &&
+        detailed.inside_unknown_count >= unknown_cluster_min_neighbors_;
+      if (blocked_all_unknown || blocked_unknown_cluster) {
+        next->unknown_obstacles.push_back({center.x(), center.y(), half_extent});
+        next->obstacle_bounds.include(center.x() - half_extent, center.y() - half_extent);
+        next->obstacle_bounds.include(center.x() + half_extent, center.y() + half_extent);
+      }
     }
   }
 
@@ -260,7 +297,7 @@ void HeightObstacleLayer::mapCallback(
 }
 
 void HeightObstacleLayer::updateBounds(
-  double, double, double,
+  const double robot_x, const double robot_y, double,
   double * min_x, double * min_y, double * max_x, double * max_y)
 {
   if (!enabled_) {
@@ -268,16 +305,43 @@ void HeightObstacleLayer::updateBounds(
   }
 
   Bounds update_bounds;
+  bool need_full_window = false;
   {
     std::lock_guard<std::mutex> lock(mutex_);
+    if (std::isfinite(robot_x) && std::isfinite(robot_y)) {
+      last_robot_x_ = robot_x;
+      last_robot_y_ = robot_y;
+      has_robot_pose_ = true;
+    }
     cycle_snapshot_ = latest_snapshot_;
     if (cycle_snapshot_) {
       update_bounds.include(cycle_snapshot_->obstacle_bounds);
     }
     update_bounds.include(dirty_bounds_);
     dirty_bounds_ = Bounds{};
-    current_ = latest_input_valid_ && cycle_snapshot_ &&
+    const bool fresh = latest_input_valid_ && cycle_snapshot_ &&
       isFresh(*cycle_snapshot_, clock_->now().nanoseconds());
+    current_ = fresh;
+    if (fresh) {
+      if (startup_unknown_ignore_radius_ > 0.0 && !startup_captured_ &&
+        std::isfinite(robot_x) && std::isfinite(robot_y))
+      {
+        startup_x_ = robot_x;
+        startup_y_ = robot_y;
+        startup_captured_ = true;
+        RCLCPP_INFO(
+          logger_,
+          "HeightObstacleLayer fixed startup unknown exemption: x=%.3f y=%.3f radius=%.3f",
+          startup_x_, startup_y_, startup_unknown_ignore_radius_);
+      }
+      if (force_bounds_update_ || was_stale_) {
+        need_full_window = true;
+        force_bounds_update_ = false;
+        was_stale_ = false;
+      }
+    } else {
+      was_stale_ = true;
+    }
   }
 
   if (!current_) {
@@ -285,10 +349,58 @@ void HeightObstacleLayer::updateBounds(
       logger_, *clock_, 2000,
       "HeightObstacleLayer is using its last valid obstacle snapshot; elevation map is unavailable or stale");
   }
+  if (need_full_window) {
+    // Ensure downstream layers (notably InflationLayer) receive a valid update
+    // window after startup, reset(), or stale->fresh recovery even on obstacle-free
+    // flat ground, without synthesizing any obstacles.
+    const double size_x = getSizeInMetersX();
+    const double size_y = getSizeInMetersY();
+    if (size_x > 0.0 && size_y > 0.0) {
+      if (layered_costmap_->isRolling() && std::isfinite(robot_x) && std::isfinite(robot_y)) {
+        update_bounds.include(robot_x - 0.5 * size_x, robot_y - 0.5 * size_y);
+        update_bounds.include(robot_x + 0.5 * size_x, robot_y + 0.5 * size_y);
+      } else {
+        update_bounds.include(getOriginX(), getOriginY());
+        update_bounds.include(getOriginX() + size_x, getOriginY() + size_y);
+      }
+    }
+  }
   if (update_bounds.valid()) {
     const double padding = std::max(jump_radius_, getResolution());
     touch(update_bounds.min_x - padding, update_bounds.min_y - padding, min_x, min_y, max_x, max_y);
     touch(update_bounds.max_x + padding, update_bounds.max_y + padding, min_x, min_y, max_x, max_y);
+  }
+}
+
+void HeightObstacleLayer::markPoint(
+  const Point & obstacle,
+  const int bounded_min_i, const int bounded_min_j,
+  const int bounded_max_i, const int bounded_max_j)
+{
+  if (obstacle.half_extent * 2.0 > getResolution()) {
+    // An elevation cell can cover several finer costmap cells.
+    const double lo_x = obstacle.x - obstacle.half_extent;
+    const double hi_x = obstacle.x + obstacle.half_extent;
+    const double lo_y = obstacle.y - obstacle.half_extent;
+    const double hi_y = obstacle.y + obstacle.half_extent;
+    int first_x, first_y, last_x, last_y;
+    worldToMapNoBounds(lo_x, lo_y, first_x, first_y);
+    worldToMapNoBounds(hi_x, hi_y, last_x, last_y);
+    for (int y = std::max(first_y, bounded_min_j); y <= std::min(last_y, bounded_max_j - 1); ++y) {
+      for (int x = std::max(first_x, bounded_min_i); x <= std::min(last_x, bounded_max_i - 1); ++x) {
+        double wx, wy;
+        mapToWorld(x, y, wx, wy);
+        if (lo_x <= wx && wx < hi_x && lo_y <= wy && wy < hi_y) {
+          setCost(x, y, nav2_costmap_2d::LETHAL_OBSTACLE);
+        }
+      }
+    }
+    return;
+  }
+  unsigned int mx = 0;
+  unsigned int my = 0;
+  if (worldToMap(obstacle.x, obstacle.y, mx, my)) {
+    setCost(mx, my, nav2_costmap_2d::LETHAL_OBSTACLE);
   }
 }
 
@@ -317,11 +429,19 @@ void HeightObstacleLayer::updateCosts(
     static_cast<unsigned int>(bounded_max_i), static_cast<unsigned int>(bounded_max_j));
 
   for (const Point & obstacle : cycle_snapshot_->obstacles) {
-    unsigned int mx = 0;
-    unsigned int my = 0;
-    if (worldToMap(obstacle.x, obstacle.y, mx, my)) {
-      setCost(mx, my, nav2_costmap_2d::LETHAL_OBSTACLE);
+    markPoint(obstacle, bounded_min_i, bounded_min_j, bounded_max_i, bounded_max_j);
+  }
+  for (const Point & obstacle : cycle_snapshot_->unknown_obstacles) {
+    if (isExemptStartupUnknown(obstacle.x, obstacle.y)) {
+      continue;
     }
+    if (unknown_cluster_max_range_ > 0.0 && has_robot_pose_ &&
+      std::hypot(obstacle.x - last_robot_x_, obstacle.y - last_robot_y_) >
+      unknown_cluster_max_range_)
+    {
+      continue;
+    }
+    markPoint(obstacle, bounded_min_i, bounded_min_j, bounded_max_i, bounded_max_j);
   }
   updateWithMax(master_grid, bounded_min_i, bounded_min_j, bounded_max_i, bounded_max_j);
 }
