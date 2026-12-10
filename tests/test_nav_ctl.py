@@ -1550,6 +1550,218 @@ class NavCtlUnitTest(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
 
+    def test_docker_204_followed_by_get_503_retains_pending_claim_and_recovers(self) -> None:
+        """Round-5 Final Regression: POST 204 -> immediate GET 503 retains PENDING_VERIFY ID across rollback & stop, never stops blindly or reports STOPPED until verified (standard + timing)."""
+        import http.server
+        import io
+        from contextlib import redirect_stdout
+        import socketserver
+        from nav_ctl.cli import main as cli_main
+
+        sock_path = self.tmp_path / "fake_docker_503.sock"
+        state = {
+            "id": "cafe1234567890ab",
+            "running": False,
+            "started_at": "0001-01-01T00:00:00Z",
+            "fail_get_after_start": True,
+            "post_started": False,
+            "stop_calls": 0,
+        }
+
+        class _Handler503(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                pass
+
+            def do_GET(self):
+                if self.path in (
+                    "/containers/elevation_env/json",
+                    f"/containers/{state['id']}/json",
+                ):
+                    if state["post_started"] and state["fail_get_after_start"]:
+                        self.send_response(503)
+                        self.end_headers()
+                        return
+                    payload = json.dumps(
+                        {
+                            "Id": state["id"],
+                            "State": {
+                                "Running": state["running"],
+                                "StartedAt": state["started_at"],
+                            },
+                        }
+                    ).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.end_headers()
+                    self.wfile.write(payload)
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+            def do_POST(self):
+                if self.path == f"/containers/{state['id']}/start":
+                    if state["running"]:
+                        self.send_response(304)
+                        self.end_headers()
+                        return
+                    state["running"] = True
+                    state["post_started"] = True
+                    state["started_at"] = "2026-12-10T23:56:00Z"
+                    self.send_response(204)
+                    self.end_headers()
+                    return
+                if self.path.startswith(f"/containers/{state['id']}/stop"):
+                    state["stop_calls"] += 1
+                    state["running"] = False
+                    self.send_response(204)
+                    self.end_headers()
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+        class _UnixServer(socketserver.UnixStreamServer):
+            allow_reuse_address = True
+
+        srv = _UnixServer(str(sock_path), _Handler503)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+        old_sock = os.environ.get("MPPI_DOCKER_SOCKET")
+        try:
+            os.environ["MPPI_DOCKER_SOCKET"] = str(sock_path)
+
+            # 1. Standard 2.5D path: POST 204 succeeds, immediate GET returns 503!
+            runner = FakeSystemRunner()
+            probe = FakeRosProbe(runner)
+            mgr = self._make_mgr(runner, probe)
+            r_fail = mgr.start("height_obstacle", livo_wait_s=0.02, elevation_wait_s=0.02)
+            self.assertFalse(r_fail.ok)
+            self.assertEqual(r_fail.code, "START_FAILED")
+            # LIVO was rolled back, container was NOT blindly stopped, and PENDING_VERIFY token IS retained!
+            self.assertNotIn("livo_system", runner.tmux_sessions)
+            self.assertEqual(state["stop_calls"], 0)
+            st1 = self.store.load()
+            self.assertEqual(st1.phase, "FAULT")
+            self.assertTrue(st1.owned.started_elevation_container)
+            self.assertEqual(
+                st1.owned.elevation_container_token,
+                "PENDING_VERIFY:cafe1234567890ab:0001-01-01T00:00:00Z",
+            )
+
+            # 2. Ordinary stop() while GET is STILL 503 MUST NOT blindly stop or report STOPPED/IDLE!
+            s_503 = mgr.stop()
+            self.assertFalse(s_503.ok)
+            self.assertEqual(s_503.code, "STOP_COMPLETED_WITH_FAULT")
+            self.assertEqual(state["stop_calls"], 0)
+            self.assertEqual(self.store.load().phase, "FAULT")
+            self.assertTrue(self.store.load().owned.started_elevation_container)
+
+            # 3. Identity mismatch on recovery (StartedAt unchanged == pre_started_at) MUST stay FAULT and NOT stop!
+            state["fail_get_after_start"] = False
+            state["started_at"] = "0001-01-01T00:00:00Z"
+            s_mismatch = mgr.stop()
+            self.assertFalse(s_mismatch.ok)
+            self.assertEqual(state["stop_calls"], 0)
+            self.assertEqual(self.store.load().phase, "FAULT")
+
+            # 4. Docker recovers with genuine new StartedAt -> stop() verifies ID & stops by immutable ID -> STOPPED/IDLE!
+            state["started_at"] = "2026-12-10T23:56:00Z"
+            s_ok = mgr.stop()
+            self.assertTrue(s_ok.ok, s_ok.message)
+            self.assertEqual(state["stop_calls"], 1)
+            self.assertFalse(state["running"])
+            self.assertEqual(self.store.load().phase, "IDLE")
+            self.assertFalse(self.store.load().owned.any_claimed())
+
+            # 5. Timing shared helper `_docker-start-exclusive` on 204 -> GET 503 emits PENDING_VERIFY token + exits 1,
+            #    and StackManager timing branch retains that PENDING_VERIFY claim in FAULT until recovery!
+            state["running"] = False
+            state["post_started"] = False
+            state["started_at"] = "0001-01-01T00:00:00Z"
+            state["fail_get_after_start"] = True
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc_t = cli_main(
+                    [
+                        "--project-root",
+                        str(PROJECT_ROOT),
+                        "--state-dir",
+                        str(self.store.runtime_dir),
+                        "_docker-start-exclusive",
+                        "elevation_env",
+                        "--socket",
+                        str(sock_path),
+                    ]
+                )
+            self.assertEqual(rc_t, 1)
+            emitted = buf.getvalue()
+            self.assertIn(
+                "MPPI_CREATED_ELEV_TOKEN=PENDING_VERIFY:cafe1234567890ab:0001-01-01T00:00:00Z",
+                emitted,
+            )
+            self.assertEqual(state["stop_calls"], 1)
+
+            # Verify StackManager timing branch retains PENDING_VERIFY token when timing script emits it and exits 1!
+            state["running"] = False
+            state["post_started"] = False
+            state["started_at"] = "0001-01-01T00:00:00Z"
+            state["fail_get_after_start"] = True
+            timing_prefix = self.tmp_path / "timing_prefix"
+            (timing_prefix / "share/fast_livo").mkdir(parents=True)
+            (timing_prefix / "share/fast_livo/FASTLIVO_BUILD_ID").write_text("build_test_01\n")
+
+            class _Timing503Runner(FakeSystemRunner):
+                def run(self, cmd, *, timeout=15.0, env=None, cwd=None) -> CmdResult:
+                    argv = [str(c) for c in cmd]
+                    if argv[0] == "/bin/bash" and "start_all_height_jump_timing.sh" in " ".join(argv):
+                        ltok = self.add_tmux_session("livo_system_timing")
+                        state["running"] = True
+                        state["post_started"] = True
+                        state["started_at"] = "2026-12-10T23:57:00Z"
+                        return CmdResult(
+                            1,
+                            f"MPPI_CREATED_LIVO_TOKEN={ltok}\n"
+                            "MPPI_CREATED_ELEV_TOKEN=PENDING_VERIFY:cafe1234567890ab:0001-01-01T00:00:00Z\n",
+                            "[ERROR] STARTED_204_VERIFY_PENDING",
+                        )
+                    return super().run(cmd, timeout=timeout, env=env, cwd=cwd)
+
+            t_runner = _Timing503Runner()
+            t_probe = FakeRosProbe(t_runner)
+            t_rec = BagRecorderManager(PROJECT_ROOT, self.store, runner=t_runner, ros_probe=t_probe, min_free_gb=0.1)
+            t_mgr = StackManager(
+                PROJECT_ROOT,
+                self.store,
+                runner=t_runner,
+                ros_probe=t_probe,
+                recorder_mgr=t_rec,
+                livo_dir=self.livo_dir,
+                timing_prefix=timing_prefix,
+                nav_stop_grace_s=0.15,
+                livo_stop_grace_s=0.15,
+            )
+            r_tfail = t_mgr.start("height_jump", livo_mode="timing", livo_wait_s=0.02, elevation_wait_s=0.02)
+            self.assertFalse(r_tfail.ok)
+            self.assertNotIn("livo_system_timing", t_runner.tmux_sessions)
+            self.assertTrue(self.store.load().owned.started_elevation_container)
+            self.assertEqual(
+                self.store.load().owned.elevation_container_token,
+                "PENDING_VERIFY:cafe1234567890ab:0001-01-01T00:00:00Z",
+            )
+            # Docker recovers -> stop() verifies and stops container -> IDLE!
+            state["fail_get_after_start"] = False
+            s_t_ok = t_mgr.stop()
+            self.assertTrue(s_t_ok.ok, s_t_ok.message)
+            self.assertEqual(state["stop_calls"], 2)
+            self.assertEqual(self.store.load().phase, "IDLE")
+        finally:
+            if old_sock is None:
+                os.environ.pop("MPPI_DOCKER_SOCKET", None)
+            else:
+                os.environ["MPPI_DOCKER_SOCKET"] = old_sock
+            srv.shutdown()
+            srv.server_close()
+
     def test_unresolved_cmd_vel_endpoint_retries_without_relaxing_multi_pub_gate(self) -> None:
         """Round-4 DDS Discovery Regression: transient single _NODE_NAME_UNKNOWN_ retries cleanly; never passes while unresolved; multi-pub still aborts immediately."""
         runner = FakeSystemRunner()

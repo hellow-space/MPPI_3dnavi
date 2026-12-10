@@ -169,11 +169,19 @@ if "$DRY_RUN"; then
     start_elevation
 else
     echo '[2/3] 独占启动高程图容器（Docker Engine API 204/304 原子校验）'
+    set +e
     CREATED_ELEV_LINE=$(
         PYTHONPATH="$PROJECT_ROOT/scripts${PYTHONPATH:+:$PYTHONPATH}" \
         python3 -m nav_ctl.cli --project-root "$PROJECT_ROOT" _docker-start-exclusive elevation_env
-    ) || exit 1
-    echo "$CREATED_ELEV_LINE"
+    )
+    ELEV_RC=$?
+    set -e
+    if [[ -n "$CREATED_ELEV_LINE" ]]; then
+        echo "$CREATED_ELEV_LINE"
+    fi
+    if (( ELEV_RC != 0 )); then
+        exit "$ELEV_RC"
+    fi
     if [[ "${MPPI_NAV_CTL_HEADLESS:-0}" != "1" ]]; then
         elevation_command=$(cat <<'COMMAND'
 exec docker exec -it elevation_env bash -lc '

@@ -363,7 +363,8 @@ class StackManager:
                     d_res_ok, elev_tok, d_err = self.docker.start_container_exclusive(
                         ELEVATION_CONTAINER_NAME
                     )
-                    if not d_res_ok:
+                    # Preserve PENDING_VERIFY:<cid>:<pre_started_at> token when POST returned 204 but GET failed!
+                    if not d_res_ok and not (elev_tok and elev_tok.startswith("PENDING_VERIFY:")):
                         elev_tok = None
                     still_mine, handed_off, can_self_clean = self._finish_stage(
                         my_run_id,

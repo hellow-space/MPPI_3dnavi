@@ -576,6 +576,7 @@ class DockerAdapter:
                 return False, None, f"查询容器 {container} 失败：{err or f'HTTP {st_code}: {data}'}"
             cid = str(data.get("Id") or "").strip()
             st_obj = data.get("State") or {}
+            pre_started_at = str(st_obj.get("StartedAt") or "").strip()
             if not cid:
                 return False, None, f"容器 {container} 未返回有效 Id"
             if bool(st_obj.get("Running", False)):
@@ -594,16 +595,30 @@ class DockerAdapter:
                     f"Docker Engine 启动容器失败：{start_err or f'HTTP {start_code}: {start_body}'}",
                 )
 
-            post_code, post_data, post_err = self._engine_request(
-                "GET", f"/containers/{quote(cid, safe='')}/json", timeout=5.0
+            # POST returned 204: WE definitely started `cid`! Retry GET briefly; if GET still fails,
+            # return a PENDING_VERIFY token preserving `cid` and `pre_started_at` so ownership is NEVER dropped!
+            last_post_err = ""
+            for delay_s in (0.0, 0.15, 0.30):
+                if delay_s > 0:
+                    time.sleep(delay_s)
+                post_code, post_data, post_err = self._engine_request(
+                    "GET", f"/containers/{quote(cid, safe='')}/json", timeout=5.0
+                )
+                if post_code == 200 and isinstance(post_data, dict):
+                    post_st = post_data.get("State") or {}
+                    started_at = str(post_st.get("StartedAt") or "").strip()
+                    if bool(post_st.get("Running", False)) and started_at:
+                        return True, f"{cid}:{started_at}", "STARTED_204"
+                    last_post_err = f"容器状态未就绪(running={post_st.get('Running')}, started_at={started_at})"
+                else:
+                    last_post_err = post_err or f"HTTP {post_code}"
+
+            pending_tok = f"PENDING_VERIFY:{cid}:{pre_started_at}"
+            return (
+                False,
+                pending_tok,
+                f"STARTED_204_VERIFY_PENDING: 容器 {container}({cid[:12]}) 已由本次 204 启动但启动后核验失败({last_post_err})，已保留待核验 ID",
             )
-            if post_code != 200 or not isinstance(post_data, dict):
-                return False, None, f"启动后查询容器实例 token 失败：{post_err or f'HTTP {post_code}'}"
-            post_st = post_data.get("State") or {}
-            started_at = str(post_st.get("StartedAt") or "").strip()
-            if not bool(post_st.get("Running", False)) or not started_at:
-                return False, None, f"容器 {container}({cid[:12]}) 启动后状态未就绪"
-            return True, f"{cid}:{started_at}", "STARTED_204"
 
         # Test-stub fallback path (for injected FakeSystemRunner): requires runner to support exclusive start status!
         res = self.runner.run(["docker", "start-exclusive", container], timeout=timeout)
@@ -629,7 +644,36 @@ class DockerAdapter:
         require_token: bool = True,
         timeout_s: int = 10,
     ) -> Tuple[bool, str]:
-        """Instance-bound container stop: targets immutable container ID and rejects missing/mismatched token."""
+        """Instance-bound container stop: targets immutable container ID and handles PENDING_VERIFY tokens."""
+        # Handle PENDING_VERIFY:<cid>:<pre_started_at> (POST returned 204, immediate GET failed):
+        if expected_token and expected_token.startswith("PENDING_VERIFY:"):
+            rest = expected_token[len("PENDING_VERIFY:") :]
+            parts = rest.split(":", 1)
+            pending_cid = parts[0].strip()
+            pre_started_at = parts[1].strip() if len(parts) == 2 else ""
+            if not pending_cid:
+                return False, "待核验容器 token 缺少不可变 ID，维持故障"
+            st_p, cur_p_tok, err_p = self.probe_container(pending_cid)
+            if st_p == TriState.ERROR:
+                return (
+                    False,
+                    f"204 已启动容器 ({pending_cid[:12]}) 仍无法核验（禁止无证据盲停或报完成）：{err_p}",
+                )
+            if st_p == TriState.ABSENT:
+                return True, "待核验 204 容器实例已停止"
+            if not cur_p_tok:
+                return False, f"204 已启动容器 ({pending_cid[:12]}) 缺少有效实例 token，维持故障"
+            cur_cid, cur_started_at = (
+                cur_p_tok.split(":", 1) if ":" in cur_p_tok else (cur_p_tok, "")
+            )
+            if cur_cid != pending_cid or (pre_started_at and cur_started_at == pre_started_at):
+                return (
+                    False,
+                    f"待核验容器身份变化或不匹配（期望 cid={pending_cid[:12]} 且 StartedAt!={pre_started_at}，当前={cur_p_tok}），维持故障",
+                )
+            # Identity verified after recovery -> promote to verified token and stop by immutable ID!
+            expected_token = cur_p_tok
+
         st, cur_tok, err = self.probe_container(container)
         if st == TriState.ABSENT:
             return True, "容器未运行"

@@ -316,8 +316,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         if args.cmd == "_docker-start-exclusive":
             adapter = DockerAdapter(CommandRunner(), socket_path=args.socket)
             ok, tok, detail = adapter.start_container_exclusive(args.container)
-            if ok and tok:
+            if tok and (ok or tok.startswith("PENDING_VERIFY:")):
                 print(f"MPPI_CREATED_ELEV_TOKEN={tok}")
+            if ok and tok:
                 return EXIT_OK
             print(f"[ERROR] {detail}", file=sys.stderr)
             return EXIT_FAILURE
