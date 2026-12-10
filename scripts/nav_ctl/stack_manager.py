@@ -1293,7 +1293,7 @@ class StackManager:
                     "send-keys",
                     "-t",
                     f"{sid}:0.0",
-                    f"cd ~/wsnew/ws_livox && source install/setup.bash && "
+                    f"source /opt/ros/humble/setup.bash && cd ~/wsnew/ws_livox && source install/setup.bash && "
                     f"export ROS_DOMAIN_ID={shlex.quote(self.ros_domain_id)} RMW_IMPLEMENTATION={shlex.quote(self.rmw_implementation)} && "
                     "ros2 launch livox_ros_driver2 msg_MID360_launch.py",
                     "C-m",
@@ -1310,7 +1310,7 @@ class StackManager:
                     "send-keys",
                     "-t",
                     f"{sid}:0.1",
-                    f"cd ~/wsnew/ws_livox && source install/setup.bash && "
+                    f"source /opt/ros/humble/setup.bash && cd ~/wsnew/ws_livox && source install/setup.bash && "
                     f"export ROS_DOMAIN_ID={shlex.quote(self.ros_domain_id)} RMW_IMPLEMENTATION={shlex.quote(self.rmw_implementation)} && "
                     "ros2 launch fast_livo nav_test.py",
                     "C-m",
@@ -1325,7 +1325,7 @@ class StackManager:
                     "send-keys",
                     "-t",
                     f"{sid}:0.2",
-                    f"cd {shlex.quote(str(self.project_root))} && source install/setup.bash && "
+                    f"source /opt/ros/humble/setup.bash && cd {shlex.quote(str(self.project_root))} && source install/setup.bash && "
                     f"export ROS_DOMAIN_ID={shlex.quote(self.ros_domain_id)} RMW_IMPLEMENTATION={shlex.quote(self.rmw_implementation)} && "
                     "ros2 launch fishbot_navigation2 pcl_to_scan.launch.py",
                     "C-m",

@@ -405,11 +405,11 @@ class BagVerifier:
     def _infer_activity_mode(
         self, timestamps: Dict[str, List[int]], deser: Dict[str, Any]
     ) -> str:
+        # Note: real Nav2 controller_server/velocity_smoother emit a final all-zero Twist on deactivate;
+        # therefore rely on planning/goal topics OR actual non-zero velocity frames (`nonzero_cmd_count > 0`).
         nav_triggers = (
             "/goal_pose",
             "/plan",
-            "/command/cmd_twist",
-            "/command/cmd_twist_smoothed",
             "/trajectories",
         )
         if any(len(timestamps.get(t, ())) > 0 for t in nav_triggers):

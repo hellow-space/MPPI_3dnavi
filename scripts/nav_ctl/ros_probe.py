@@ -323,8 +323,24 @@ def _worker_snapshot(
     topic_types = dict(node.get_topic_names_and_types())
     discovered = sorted(topic_types.keys())
 
-    # 1. Inspect /cmd_vel endpoints preserving GIDs
+    # 1. Inspect /cmd_vel endpoints preserving GIDs; if DDS participant metadata is still settling
+    #    (_NODE_NAME_UNKNOWN_), spin boundedly (up to 1.0s) until names resolve before reporting.
     cmd_vel_pubs = _collect_cmd_vel_endpoints(node, runner)
+    if any(
+        "_NODE_NAME_UNKNOWN_" in p["node_full_name"]
+        or "_NODE_NAMESPACE_UNKNOWN_" in p["node_full_name"]
+        for p in cmd_vel_pubs
+    ):
+        settle_end = time.monotonic() + 1.0
+        while time.monotonic() < settle_end:
+            rclpy.spin_once(node, timeout_sec=0.05)
+            cmd_vel_pubs = _collect_cmd_vel_endpoints(node, runner)
+            if not any(
+                "_NODE_NAME_UNKNOWN_" in p["node_full_name"]
+                or "_NODE_NAMESPACE_UNKNOWN_" in p["node_full_name"]
+                for p in cmd_vel_pubs
+            ):
+                break
 
     # 2. Query lifecycle states asynchronously in parallel
     lifecycle_states: Dict[str, str] = {}

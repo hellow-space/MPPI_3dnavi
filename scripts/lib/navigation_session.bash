@@ -80,10 +80,27 @@ start_navigation_session() {
     tmux split-window -v -t "${session_target}:0.1"
     tmux select-layout -t "${session_target}:0" tiled
 
+    local ros_env_prefix="source /opt/ros/humble/setup.bash && source install/setup.bash"
+    if [[ -n "${ROS_DOMAIN_ID:-}" ]]; then
+        ros_env_prefix+=" && export ROS_DOMAIN_ID=$(printf '%q' "$ROS_DOMAIN_ID")"
+    fi
+    if [[ -n "${RMW_IMPLEMENTATION:-}" ]]; then
+        ros_env_prefix+=" && export RMW_IMPLEMENTATION=$(printf '%q' "$RMW_IMPLEMENTATION")"
+    fi
+    if [[ -n "${ROS_LOCALHOST_ONLY:-}" ]]; then
+        ros_env_prefix+=" && export ROS_LOCALHOST_ONLY=$(printf '%q' "$ROS_LOCALHOST_ONLY")"
+    fi
+    if [[ -n "${FASTRTPS_DEFAULT_PROFILES_FILE:-}" ]]; then
+        ros_env_prefix+=" && export FASTRTPS_DEFAULT_PROFILES_FILE=$(printf '%q' "$FASTRTPS_DEFAULT_PROFILES_FILE")"
+    fi
+    if [[ -n "${SKIP_DEFAULT_XML:-}" ]]; then
+        ros_env_prefix+=" && export SKIP_DEFAULT_XML=$(printf '%q' "$SKIP_DEFAULT_XML")"
+    fi
+
     # pane 0：Nav2
     tmux select-pane -t "${session_target}:0.0" -T "Navigation ${label}"
     tmux send-keys -t "${session_target}:0.0" "cd $quoted_root" C-m
-    tmux send-keys -t "${session_target}:0.0" 'source install/setup.bash' C-m
+    tmux send-keys -t "${session_target}:0.0" "$ros_env_prefix" C-m
     tmux send-keys -t "${session_target}:0.0" \
         "ros2 launch fishbot_navigation2 ${launch_file} params_file:=$quoted_root/src/fishbot_navigation2/config/${params_file}" C-m
 
@@ -97,7 +114,7 @@ start_navigation_session() {
         pane="${session_target}:0.$((index + 1))"
         tmux select-pane -t "$pane" -T "$node"
         tmux send-keys -t "$pane" "cd $quoted_root" C-m
-        tmux send-keys -t "$pane" "source install/setup.bash && ros2 run fishbot_navigation2 $node.py" C-m
+        tmux send-keys -t "$pane" "$ros_env_prefix && ros2 run fishbot_navigation2 $node.py" C-m
     done
 
     tmux select-pane -t "${session_target}:0.0"
