@@ -524,10 +524,18 @@ def _worker_cancel_and_observe_zero(
         "/follow_path/_action/cancel_goal",
     ]
     clients = [node.create_client(CancelGoal, srv) for srv in cancel_services]
-    ready_end = time.monotonic() + 0.45
+    # Bounded discovery settle so Fast DDS / CycloneDDS finishes resolving action services AND /cmd_vel endpoint names
+    ready_end = time.monotonic() + (1.2 if expect_nav_services else 0.7)
     while time.monotonic() < ready_end:
         rclpy.spin_once(node, timeout_sec=0.05)
-        if all(c.service_is_ready() for c in clients):
+        svcs_ok = (not expect_nav_services) or all(c.service_is_ready() for c in clients)
+        pub_infos = node.get_publishers_info_by_topic("/cmd_vel")
+        names_settled = not any(
+            "_NODE_NAME_UNKNOWN_" in (i.node_name or "")
+            or "_NODE_NAMESPACE_UNKNOWN_" in (i.node_namespace or "")
+            for i in pub_infos
+        )
+        if svcs_ok and names_settled:
             break
 
     futures = []
