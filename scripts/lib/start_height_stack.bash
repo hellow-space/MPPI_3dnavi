@@ -47,6 +47,12 @@ echo "ROS_DOMAIN_ID=$ROS_DOMAIN_ID  RMW_IMPLEMENTATION=$RMW_IMPLEMENTATION"
 # tmux 已运行时，新会话使用服务端环境，需要同步这两个 ROS 设置。
 # 没有服务端时，start_livo.sh 创建的服务端会直接继承本脚本环境。
 if ! "$DRY_RUN" && tmux list-sessions >/dev/null 2>&1; then
+    for existing_nav in mppi_nav_height_obstacle mppi_nav_height_jump mppi_nav_with_tf mppi_nav_draw_path livo_system_timing; do
+        if tmux has-session -t "=$existing_nav" 2>/dev/null; then
+            echo "拒绝启动：检测到已有运行中的会话 $existing_nav，请先执行停止脚本或 ./scripts/nav_ctl.sh stop。" >&2
+            exit 1
+        fi
+    done
     tmux set-environment -g ROS_DOMAIN_ID "$ROS_DOMAIN_ID"
     tmux set-environment -g RMW_IMPLEMENTATION "$RMW_IMPLEMENTATION"
 fi
