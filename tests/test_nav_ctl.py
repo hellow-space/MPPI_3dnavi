@@ -184,9 +184,14 @@ class FakeSystemRunner(CommandRunner):
                 sname = argv[s_idx]
                 if sname == "mppi_bag_record" and self.on_recorder_new_session_hook:
                     self.on_recorder_new_session_hook()
-                self.add_tmux_session(sname)
-                return CmdResult(0, "", "")
-            if sub == "set-environment":
+                with self._lock:
+                    already = sname in self.tmux_sessions
+                if already:
+                    return CmdResult(1, "", f"duplicate session: {sname}")
+                tok = self.add_tmux_session(sname)
+                out = f"{tok}\n" if "-P" in argv else ""
+                return CmdResult(0, out, "")
+            if sub in ("set-environment", "set-option", "select-pane", "split-window", "select-layout"):
                 return CmdResult(0, "", "")
 
         if argv[0] == "docker":
@@ -236,7 +241,14 @@ class FakeSystemRunner(CommandRunner):
                     self.on_nav_start_hook()
                 for prof in ("height_obstacle", "height_jump", "with_tf", "draw_path"):
                     if f"start_navigation_session {prof}" in joined:
-                        self.add_tmux_session(f"mppi_nav_{prof}", pid=1234)
+                        sname = f"mppi_nav_{prof}"
+                        no_replace = (env or {}).get("MPPI_NAV_CTL_NO_REPLACE") == "1"
+                        with self._lock:
+                            exists = sname in self.tmux_sessions
+                        if no_replace and exists:
+                            return CmdResult(1, "", f"拒绝启动：同名会话 {sname} 已存在")
+                        tok = self.add_tmux_session(sname, pid=1234)
+                        return CmdResult(0, f"MPPI_CREATED_SESSION_TOKEN={tok}\n", "")
                 return CmdResult(0, "", "")
 
         return CmdResult(0, "", "")
@@ -268,6 +280,7 @@ class FakeRosProbe:
         self.cancel_status: str = "no_active_goal"
         self.deactivate_status: str = "deactivated"
         self.cancel_call_count: int = 0
+        self.on_snapshot_hook: Optional[Callable[[], None]] = None
 
     def snapshot(
         self,
@@ -277,6 +290,8 @@ class FakeRosProbe:
         default_max_fresh_age_s: float = 1.0,
         check_lifecycle: bool = True,
     ) -> RosGraphSnapshot:
+        if self.on_snapshot_hook:
+            self.on_snapshot_hook()
         if not self.probe_ok:
             return RosGraphSnapshot(
                 probe_ok=False,
@@ -1252,6 +1267,371 @@ class NavCtlUnitTest(unittest.TestCase):
         r_blocked = mgr.start("height_obstacle")
         self.assertFalse(r_blocked.ok)
         self.assertEqual(r_blocked.code, "FAULT_LATCHED")
+
+    def test_post_join_handoff_during_stopping_probe_never_drops_token(self) -> None:
+        """P1-1 Round-3 Regression: hung Nav2 spawn unblocks AFTER stop closed handoff gate while stop is still paused in post-stop ROS probe!"""
+        runner = FakeSystemRunner()
+        probe = FakeRosProbe(runner)
+        rec = BagRecorderManager(PROJECT_ROOT, self.store, runner=runner, ros_probe=probe, min_free_gb=0.1)
+        mgr = StackManager(
+            PROJECT_ROOT,
+            self.store,
+            runner=runner,
+            ros_probe=probe,
+            recorder_mgr=rec,
+            livo_dir=self.livo_dir,
+            in_flight_join_timeout_s=0.5,
+            nav_stop_grace_s=0.15,
+            livo_stop_grace_s=0.15,
+        )
+
+        nav_entered = threading.Event()
+        nav_release = threading.Event()
+        stop_in_post_probe = threading.Event()
+        stop_probe_release = threading.Event()
+        arm_post_probe_barrier = {"armed": False}
+
+        def _nav_hook() -> None:
+            nav_entered.set()
+            nav_release.wait(timeout=5.0)
+
+        def _snap_hook() -> None:
+            if arm_post_probe_barrier["armed"]:
+                arm_post_probe_barrier["armed"] = False
+                stop_in_post_probe.set()
+                stop_probe_release.wait(timeout=5.0)
+
+        runner.on_nav_start_hook = _nav_hook
+        probe.on_snapshot_hook = _snap_hook
+        start_out = {}
+        stop_out = {}
+
+        t_start = threading.Thread(
+            target=lambda: start_out.setdefault(
+                "res",
+                mgr.start("height_obstacle", livo_wait_s=0.02, elevation_wait_s=0.02),
+            )
+        )
+        t_start.start()
+        self.assertTrue(nav_entered.wait(timeout=2.0))
+
+        # Arm barrier for stop()'s post-stop ROS probe, then invoke stop()
+        arm_post_probe_barrier["armed"] = True
+        t_stop = threading.Thread(target=lambda: stop_out.setdefault("res", mgr.stop()))
+        t_stop.start()
+
+        # Wait until stop() timed out joining, closed handoff gate, tore down LIVO/Docker, and entered post-stop ROS probe (STILL in STOPPING!)
+        self.assertTrue(stop_in_post_probe.wait(timeout=4.0))
+        self.assertEqual(self.store.load().phase, "STOPPING")
+        self.assertFalse(self.store.load().in_flight_handoff_open)
+
+        # NOW release hung Nav2 spawn WHILE stop() is paused in STOPPING!
+        nav_release.set()
+        t_start.join(timeout=3.0)
+
+        # Late Nav2 spawn MUST have seen handoff closed and self-cleaned its own newly created session!
+        self.assertEqual(runner.tmux_sessions, {})
+
+        # Release stop() from post-stop probe -> finishes cleanly, zero orphan Nav2 session, retry stop -> IDLE!
+        stop_probe_release.set()
+        t_stop.join(timeout=3.0)
+        self.assertEqual(runner.tmux_sessions, {})
+        self.assertEqual(runner.docker_running, {})
+
+        runner.on_nav_start_hook = None
+        probe.on_snapshot_hook = None
+        s_clean = mgr.stop()
+        self.assertTrue(s_clean.ok, s_clean.message)
+        self.assertEqual(self.store.load().phase, "IDLE")
+
+    def test_spawn_failure_with_external_same_name_session_never_kills_external(self) -> None:
+        """P1-2 Round-3 Regression: external same-name LIVO or Nav2 appearing during spawn failure MUST NEVER be claimed or killed by rollback!"""
+        runner = FakeSystemRunner()
+        probe = FakeRosProbe(runner)
+        mgr = self._make_mgr(runner, probe)
+
+        # Case A: External livo_system races in right after preflight, before atomic create_session_atomic("livo_system")!
+        orig_run = runner.run
+        injected_livo = {"done": False, "tok": None}
+
+        def _race_livo(cmd, **kwargs):
+            argv = [str(c) for c in cmd]
+            if (
+                not injected_livo["done"]
+                and len(argv) >= 4
+                and argv[0] == "tmux"
+                and argv[1] == "new-session"
+                and "livo_system" in argv
+            ):
+                injected_livo["done"] = True
+                injected_livo["tok"] = runner.add_tmux_session("livo_system", token="$ext1:1999000001")
+            return orig_run(cmd, **kwargs)
+
+        runner.run = _race_livo  # type: ignore[method-assign]
+        try:
+            r_livo_fail = mgr.start("height_obstacle", livo_wait_s=0.02, elevation_wait_s=0.02)
+        finally:
+            runner.run = orig_run  # type: ignore[method-assign]
+
+        self.assertFalse(r_livo_fail.ok)
+        self.assertEqual(r_livo_fail.code, "START_FAILED")
+        # External livo_system MUST survive untouched!
+        self.assertEqual(runner.tmux_sessions.get("livo_system"), "$ext1:1999000001")
+        runner.tmux_sessions.clear()
+        mgr.stop()
+
+        # Case B: External mppi_nav_height_obstacle races in right before Stage 3 start_navigation_session!
+        def _race_nav() -> None:
+            runner.add_tmux_session("mppi_nav_height_obstacle", token="$ext2:1999000002")
+
+        runner.on_nav_start_hook = _race_nav
+        r_nav_fail = mgr.start("height_obstacle", livo_wait_s=0.02, elevation_wait_s=0.02)
+        runner.on_nav_start_hook = None
+
+        self.assertFalse(r_nav_fail.ok)
+        self.assertEqual(r_nav_fail.code, "START_FAILED")
+        # Our own LIVO & Docker WERE rolled back, while external mppi_nav_height_obstacle ($ext2) stayed UNTOUCHED!
+        self.assertNotIn("livo_system", runner.tmux_sessions)
+        self.assertEqual(runner.docker_running, {})
+        self.assertEqual(runner.tmux_sessions.get("mppi_nav_height_obstacle"), "$ext2:1999000002")
+
+    def test_isolated_domain_no_chassis_real_tmux_cold_start_stop_and_bag_finalize(self) -> None:
+        """End-to-end no-chassis cold start -> record -> stop-all -> detached bag verify on isolated TMUX_TMPDIR + ROS_DOMAIN_ID=94."""
+        dds_xml = PROJECT_ROOT / "src/fishbot_navigation2/config/nav_sim_fastdds.xml"
+        tmux_tmp = self.tmp_path / "tmux_sock"
+        tmux_tmp.mkdir(mode=0o700)
+        bags_override_root = self.tmp_path / "bags_root"
+        bags_override_root.mkdir()
+
+        # Write a small real ROS 2 no-chassis harness providing all 5 real Nav2 LifecycleNodes + Action CancelGoal + stamped topics
+        harness_py = self.tmp_path / "mock_nav2_lifecycle_harness.py"
+        harness_py.write_text(
+            "import sys, time\n"
+            "import rclpy\n"
+            "from rclpy.executors import MultiThreadedExecutor\n"
+            "from rclpy.lifecycle import LifecycleNode\n"
+            "from rclpy.node import Node\n"
+            "from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy\n"
+            "from action_msgs.srv import CancelGoal\n"
+            "from geometry_msgs.msg import TransformStamped\n"
+            "from grid_map_msgs.msg import GridMap\n"
+            "from lifecycle_msgs.msg import Transition\n"
+            "from nav_msgs.msg import OccupancyGrid, Odometry\n"
+            "from sensor_msgs.msg import PointCloud2\n"
+            "from tf2_msgs.msg import TFMessage\n"
+            "\n"
+            "rclpy.init()\n"
+            "names = ['controller_server', 'planner_server', 'behavior_server', 'bt_navigator', 'velocity_smoother']\n"
+            "exec_ = MultiThreadedExecutor()\n"
+            "nodes = []\n"
+            "for n in names:\n"
+            "    ln = LifecycleNode(n)\n"
+            "    ln.trigger_configure()\n"
+            "    ln.trigger_activate()\n"
+            "    nodes.append(ln)\n"
+            "    exec_.add_node(ln)\n"
+            "pub_node = Node('sim_sensors_harness')\n"
+            "pub_node.create_service(CancelGoal, '/navigate_to_pose/_action/cancel_goal', lambda req, resp: resp)\n"
+            "pub_node.create_service(CancelGoal, '/follow_path/_action/cancel_goal', lambda req, resp: resp)\n"
+            "latched = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE, durability=DurabilityPolicy.TRANSIENT_LOCAL)\n"
+            "p_odom = pub_node.create_publisher(Odometry, '/aft_mapped_to_init', 10)\n"
+            "p_elev = pub_node.create_publisher(GridMap, '/elevation_mapping_node/elevation_map', 10)\n"
+            "p_hdiff = pub_node.create_publisher(OccupancyGrid, '/height_obstacle_layer/height_difference_map', 10)\n"
+            "p_pc = pub_node.create_publisher(PointCloud2, '/cloud_registered', 10)\n"
+            "p_lc = pub_node.create_publisher(OccupancyGrid, '/local_costmap/costmap', latched)\n"
+            "p_gc = pub_node.create_publisher(OccupancyGrid, '/global_costmap/costmap', latched)\n"
+            "p_map = pub_node.create_publisher(OccupancyGrid, '/map', latched)\n"
+            "p_tf = pub_node.create_publisher(TFMessage, '/tf', 10)\n"
+            "p_tfs = pub_node.create_publisher(TFMessage, '/tf_static', latched)\n"
+            "st = TFMessage()\n"
+            "ts_m = TransformStamped(); ts_m.header.frame_id='map'; ts_m.child_frame_id='camera_init'; ts_m.transform.rotation.w=1.0\n"
+            "st.transforms.append(ts_m); p_tfs.publish(st); p_map.publish(OccupancyGrid())\n"
+            "def tick():\n"
+            "    now = pub_node.get_clock().now().to_msg()\n"
+            "    od = Odometry(); od.header.stamp = now; od.header.frame_id='camera_init'; p_odom.publish(od)\n"
+            "    gm = GridMap(); gm.header.stamp = now; gm.header.frame_id='map'; p_elev.publish(gm)\n"
+            "    pc = PointCloud2(); pc.header.stamp = now; pc.header.frame_id='map'; p_pc.publish(pc)\n"
+            "    hd = OccupancyGrid(); hd.header.stamp = now; p_hdiff.publish(hd)\n"
+            "    lc = OccupancyGrid(); lc.header.stamp = now; p_lc.publish(lc)\n"
+            "    gc = OccupancyGrid(); gc.header.stamp = now; p_gc.publish(gc)\n"
+            "    tf = TFMessage(); td = TransformStamped(); td.header.stamp=now; td.header.frame_id='camera_init'; td.child_frame_id='base_link'; td.transform.rotation.w=1.0\n"
+            "    tf.transforms.append(td); p_tf.publish(tf)\n"
+            "pub_node.create_timer(0.1, tick)\n"
+            "exec_.add_node(pub_node)\n"
+            "try:\n"
+            "    exec_.spin()\n"
+            "except KeyboardInterrupt:\n"
+            "    pass\n"
+            "finally:\n"
+            "    for nd in nodes + [pub_node]:\n"
+            "        nd.destroy_node()\n"
+            "    rclpy.try_shutdown()\n",
+            encoding="utf-8",
+        )
+
+        class RealTmuxMockDockerRunner(CommandRunner):
+            """Uses REAL tmux server in isolated TMUX_TMPDIR + REAL detached spawns; mocks ONLY docker and nav2 launch body."""
+
+            def __init__(self, harness_path: Path, keep_zero_path: Path) -> None:
+                self.docker_running: Dict[str, str] = {}
+                self.harness_path = harness_path
+                self.keep_zero_path = keep_zero_path
+
+            def run(self, cmd, *, timeout=15.0, env=None, cwd=None) -> CmdResult:
+                argv = [str(c) for c in cmd]
+                if argv[0] == "docker":
+                    sub = argv[1]
+                    if sub == "inspect":
+                        tok = self.docker_running.get("elevation_env")
+                        if tok:
+                            return CmdResult(0, f"true\t{tok}\n", "")
+                        return CmdResult(0, "false\tstopped_elev:0\n", "")
+                    if sub == "start":
+                        self.docker_running["elevation_env"] = "iso_cid_1:2026-12-10T23:00:00Z"
+                        return CmdResult(0, "elevation_env\n", "")
+                    if sub == "stop":
+                        self.docker_running.pop("elevation_env", None)
+                        return CmdResult(0, "iso_cid_1\n", "")
+                if argv[0] == "/bin/bash" and "start_navigation_session" in " ".join(argv):
+                    # Create REAL tmux session atomically in isolated TMUX_TMPDIR hosting real lifecycle nodes + real keep_zero.py!
+                    res = super().run(
+                        [
+                            "tmux",
+                            "new-session",
+                            "-d",
+                            "-s",
+                            "mppi_nav_height_obstacle",
+                            "-n",
+                            "main",
+                            "-P",
+                            "-F",
+                            "#{session_id}:#{session_created}",
+                            f"python3 {self.harness_path}",
+                        ],
+                        timeout=5.0,
+                        env=env,
+                        cwd=cwd,
+                    )
+                    if res.returncode != 0:
+                        return res
+                    tok = res.stdout.strip().splitlines()[0].strip()
+                    sid = tok.split(":", 1)[0]
+                    super().run(
+                        [
+                            "tmux",
+                            "split-window",
+                            "-h",
+                            "-t",
+                            f"{sid}:0.0",
+                            f"python3 {self.keep_zero_path}",
+                        ],
+                        timeout=5.0,
+                        env=env,
+                        cwd=cwd,
+                    )
+                    return CmdResult(0, f"MPPI_CREATED_SESSION_TOKEN={tok}\n", "")
+                return super().run(cmd, timeout=timeout, env=env, cwd=cwd)
+
+        iso_env_keys = (
+            "TMUX_TMPDIR",
+            "TMUX",
+            "ROS_DOMAIN_ID",
+            "ROS_LOCALHOST_ONLY",
+            "RMW_IMPLEMENTATION",
+            "SKIP_DEFAULT_XML",
+            "FASTRTPS_DEFAULT_PROFILES_FILE",
+            "MPPI_NAV_CTL_HEADLESS",
+            "MPPI_NAV_CTL_LIVO_MOCK_PANES",
+        )
+        old_env = {k: os.environ.get(k) for k in iso_env_keys}
+        try:
+            os.environ["TMUX_TMPDIR"] = str(tmux_tmp)
+            os.environ.pop("TMUX", None)
+            os.environ["ROS_DOMAIN_ID"] = "94"
+            os.environ["ROS_LOCALHOST_ONLY"] = "0"
+            os.environ["RMW_IMPLEMENTATION"] = "rmw_fastrtps_cpp"
+            os.environ["MPPI_NAV_CTL_HEADLESS"] = "1"
+            os.environ["MPPI_NAV_CTL_LIVO_MOCK_PANES"] = "1"
+            if dds_xml.is_file():
+                os.environ["SKIP_DEFAULT_XML"] = "1"
+                os.environ["FASTRTPS_DEFAULT_PROFILES_FILE"] = str(dds_xml)
+
+            runner = RealTmuxMockDockerRunner(
+                harness_py, PROJECT_ROOT / "src/fishbot_navigation2/nodes/keep_zero.py"
+            )
+            real_probe = RosProbe(
+                PROJECT_ROOT, ros_domain_id="94", rmw_implementation="rmw_fastrtps_cpp"
+            )
+            rec_mgr = BagRecorderManager(
+                PROJECT_ROOT, self.store, runner=runner, ros_probe=real_probe, min_free_gb=0.1
+            )
+            # Redirect bag output into temporary directory so repo stays clean!
+            rec_mgr.toolkit_root = bags_override_root
+            (bags_override_root / "config").mkdir(parents=True, exist_ok=True)
+            (bags_override_root / "config" / "elevation_recording_topics.sh").write_text(
+                (PROJECT_ROOT / "nav_experiment_toolkit/config/elevation_recording_topics.sh").read_text(
+                    encoding="utf-8"
+                ),
+                encoding="utf-8",
+            )
+
+            mgr = StackManager(
+                PROJECT_ROOT,
+                self.store,
+                runner=runner,
+                ros_probe=real_probe,
+                recorder_mgr=rec_mgr,
+                livo_dir=self.livo_dir,
+            )
+
+            # 1. Cold start -> REAL tmux sessions + REAL 5 lifecycle nodes + REAL keep_zero.py PID & GID verified -> READY!
+            res_start = mgr.start(
+                "height_obstacle",
+                livo_wait_s=0.1,
+                elevation_wait_s=0.1,
+                readiness_timeout_s=15.0,
+            )
+            self.assertTrue(res_start.ok, f"Cold start failed: {res_start.message} | {res_start.details}")
+            st_ready = self.store.load()
+            self.assertEqual(st_ready.phase, "READY")
+            self.assertIsNotNone(st_ready.owned.nav_session_token)
+            self.assertIsNotNone(st_ready.owned.livo_session_token)
+
+            # 2. Start REAL managed rosbag recording in REAL mppi_bag_record tmux session!
+            res_rec = rec_mgr.start_recording(tag="cold_iso")
+            self.assertTrue(res_rec.ok, f"Record start failed: {res_rec.message}")
+            bag_dir = Path(res_rec.bag_dir)
+            time.sleep(1.5)
+
+            # 3. Cold stop -> deactivates REAL lifecycle nodes, confirms continuous zero /cmd_vel, kills REAL tmux sessions by ID, detaches bag finalize!
+            res_stop = mgr.stop()
+            self.assertTrue(res_stop.ok, f"Cold stop failed: {res_stop.message} | {res_stop.details}")
+            self.assertEqual(res_stop.stop_safety.deactivate_status, "deactivated")
+            self.assertEqual(res_stop.stop_safety.cancel_status, "no_active_goal")
+            self.assertTrue(res_stop.stop_safety.zero_cmd_observed)
+            self.assertTrue(res_stop.stop_safety.sole_publisher_verified)
+            self.assertEqual(self.store.load().phase, "IDLE")
+
+            # 4. Wait up to 15s for detached `_finalize-bag-bg` worker to SIGINT real recorder, flush bag, and write 3-column report!
+            report_json = bag_dir / "bag_check_report.json"
+            deadline = time.monotonic() + 15.0
+            while time.monotonic() < deadline and not report_json.is_file():
+                time.sleep(0.3)
+            self.assertTrue(report_json.is_file(), f"Detached bag report not written in {bag_dir}")
+            rep = json.loads(report_json.read_text(encoding="utf-8"))
+            self.assertEqual(rep["file_integrity"]["verdict"], "PASS", rep["file_integrity"])
+            self.assertEqual(rep["data_analyzability"]["verdict"], "PASS", rep["data_analyzability"])
+            self.assertEqual(rep["anomaly_scan"]["verdict"], "INDETERMINATE", rep["anomaly_scan"])
+            # Real isolated tmux server MUST have 0 remaining managed sessions!
+            self.assertEqual(mgr.tmux.list_sessions(), [])
+        finally:
+            # Always clean up isolated tmux server
+            subprocess.run(["tmux", "kill-server"], capture_output=True, check=False)
+            for k, v in old_env.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
 
     def test_desktop_shortcuts_installer_and_uninstaller(self) -> None:
         desk = self.tmp_path / "Desktop"

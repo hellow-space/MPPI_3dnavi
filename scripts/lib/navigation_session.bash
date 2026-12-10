@@ -43,29 +43,48 @@ start_navigation_session() {
     esac
     printf -v quoted_root '%q' "$project_root"
 
-    if tmux has-session -t "$session" 2>/dev/null; then
-        echo "发现旧的 $session，正在关闭..."
-        close_navigation_session "$session" || return 1
+    local session_target="$session"
+    local created_token=""
+    if [[ "${MPPI_NAV_CTL_NO_REPLACE:-0}" == "1" ]]; then
+        if tmux has-session -t "=$session" 2>/dev/null; then
+            echo "拒绝启动：同名会话 $session 已存在，不自动替换外部会话。" >&2
+            return 1
+        fi
+        created_token=$(tmux new-session -d -s "$session" -n main -P -F '#{session_id}:#{session_created}') || return 1
+        if [[ -z "$created_token" || "$created_token" != *:* ]]; then
+            echo "创建会话 $session 失败：未返回实例 token。" >&2
+            return 1
+        fi
+        session_target="${created_token%%:*}"
+        if [[ -n "${MPPI_NAV_CTL_RUN_ID:-}" ]]; then
+            tmux set-environment -t "$session_target" MPPI_NAV_CTL_RUN_ID "$MPPI_NAV_CTL_RUN_ID" || true
+        fi
+        echo "MPPI_CREATED_SESSION_TOKEN=${created_token}"
+    else
+        if tmux has-session -t "$session" 2>/dev/null; then
+            echo "发现旧的 $session，正在关闭..."
+            close_navigation_session "$session" || return 1
+        fi
+        tmux new-session -d -s "$session" -n main
     fi
 
-    tmux new-session -d -s "$session" -n main
-    tmux set-option -t "$session" mouse on
-    tmux set-option -t "$session" pane-border-status top
-    tmux set-option -t "$session" pane-border-format \
+    tmux set-option -t "$session_target" mouse on
+    tmux set-option -t "$session_target" pane-border-status top
+    tmux set-option -t "$session_target" pane-border-format \
         ' #{pane_index} | #{pane_title} '
 
-    tmux split-window -h -t "$session:0.0"
+    tmux split-window -h -t "${session_target}:0.0"
     if [[ $profile == with_tf ]]; then
-        tmux split-window -v -t "$session:0.0"
+        tmux split-window -v -t "${session_target}:0.0"
     fi
-    tmux split-window -v -t "$session:0.1"
-    tmux select-layout -t "$session:0" tiled
+    tmux split-window -v -t "${session_target}:0.1"
+    tmux select-layout -t "${session_target}:0" tiled
 
     # pane 0：Nav2
-    tmux select-pane -t "$session:0.0" -T "Navigation ${label}"
-    tmux send-keys -t "$session:0.0" "cd $quoted_root" C-m
-    tmux send-keys -t "$session:0.0" 'source install/setup.bash' C-m
-    tmux send-keys -t "$session:0.0" \
+    tmux select-pane -t "${session_target}:0.0" -T "Navigation ${label}"
+    tmux send-keys -t "${session_target}:0.0" "cd $quoted_root" C-m
+    tmux send-keys -t "${session_target}:0.0" 'source install/setup.bash' C-m
+    tmux send-keys -t "${session_target}:0.0" \
         "ros2 launch fishbot_navigation2 ${launch_file} params_file:=$quoted_root/src/fishbot_navigation2/config/${params_file}" C-m
 
     local nodes=(keep_zero initial_pose_tf)
@@ -75,15 +94,17 @@ start_navigation_session() {
     local index node pane
     for index in "${!nodes[@]}"; do
         node=${nodes[index]}
-        pane="$session:0.$((index + 1))"
+        pane="${session_target}:0.$((index + 1))"
         tmux select-pane -t "$pane" -T "$node"
         tmux send-keys -t "$pane" "cd $quoted_root" C-m
         tmux send-keys -t "$pane" "source install/setup.bash && ros2 run fishbot_navigation2 $node.py" C-m
     done
 
-    tmux select-pane -t "$session:0.0"
+    tmux select-pane -t "${session_target}:0.0"
 
-    gnome-terminal --window \
-        --title="MPPI Navigation ${label}" \
-        -- bash -lc "tmux attach-session -t $session"
+    if [[ "${MPPI_NAV_CTL_HEADLESS:-0}" != "1" ]]; then
+        gnome-terminal --window \
+            --title="MPPI Navigation ${label}" \
+            -- bash -lc "tmux attach-session -t ${session_target}"
+    fi
 }

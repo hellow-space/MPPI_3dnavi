@@ -171,6 +171,56 @@ class TmuxAdapter:
             return TriState.ABSENT, ""
         return TriState.ERROR, (res.stderr or f"tmux list-sessions rc={res.returncode}").strip()
 
+    def create_session_atomic(
+        self,
+        session: str,
+        *,
+        window_name: str = "main",
+        command: Optional[str] = None,
+        run_id: Optional[str] = None,
+        timeout: float = 5.0,
+    ) -> Tuple[bool, Optional[str], str]:
+        """Atomically create a new tmux session without replacing existing ones, returning its immutable token.
+
+        Uses `tmux new-session -d -s <session> -P -F '#{session_id}:#{session_created}'` so tmux itself
+        rejects duplicate names and emits the exact newly created instance token on stdout (zero name-based lookup!).
+        """
+        cmd = [
+            "tmux",
+            "new-session",
+            "-d",
+            "-s",
+            session,
+            "-n",
+            window_name,
+            "-P",
+            "-F",
+            "#{session_id}:#{session_created}",
+        ]
+        if command:
+            cmd.append(command)
+        res = self.runner.run(cmd, timeout=timeout)
+        if res.returncode != 0:
+            err = (res.stderr or res.stdout or f"tmux new-session rc={res.returncode}").strip()
+            return False, None, err
+
+        token = ""
+        for line in res.stdout.splitlines():
+            line = line.strip()
+            if line and ":" in line:
+                token = line
+                break
+        if not token:
+            return False, None, "tmux new-session 未返回有效实例 token"
+
+        sid = _parse_tmux_session_id(token)
+        if run_id and sid:
+            self.runner.run(
+                ["tmux", "set-environment", "-t", sid, "MPPI_NAV_CTL_RUN_ID", run_id],
+                timeout=2.0,
+            )
+        return True, token, ""
+
     def has_session(self, session: str) -> bool:
         state, _, _ = self.probe_session(session)
         return state == TriState.PRESENT

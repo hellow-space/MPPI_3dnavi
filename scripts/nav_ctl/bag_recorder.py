@@ -305,7 +305,7 @@ class BagRecorderManager:
             json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
         )
 
-        # 2. Launch tmux session OUTSIDE lock!
+        # 2. Atomically create recorder tmux session OUTSIDE lock (fails on duplicate name, returns exact instance token!)
         install_setup = self.project_root / "install" / "setup.bash"
         setup_chain = "source /opt/ros/humble/setup.bash"
         if install_setup.is_file():
@@ -317,28 +317,20 @@ class BagRecorderManager:
             f"export RMW_IMPLEMENTATION={shlex.quote(self.rmw_implementation)} && "
             f"exec ros2 bag record --include-hidden-topics --output {shlex.quote(str(bag_dir))} {topics_quoted}"
         )
-        t_res = self.runner.run(
-            [
-                "tmux",
-                "new-session",
-                "-d",
-                "-s",
-                RECORDER_TMUX_SESSION,
-                "-n",
-                "recorder",
-                f"bash -lc {shlex.quote(rec_cmd)}",
-            ],
+        ok_create, sess_tok, create_err = self.tmux.create_session_atomic(
+            RECORDER_TMUX_SESSION,
+            window_name="recorder",
+            command=f"bash -lc {shlex.quote(rec_cmd)}",
+            run_id=my_rec_id,
             timeout=5.0,
         )
-        if t_res.returncode != 0:
+        if not ok_create or not sess_tok:
             self._clear_lease_if_matches(my_rec_id)
             return RecordActionResult(
                 False,
                 "RECORDER_START_FAILED",
-                f"启动录包 tmux 会话失败({t_res.returncode}): {(t_res.stderr or t_res.stdout).strip()}",
+                f"原子创建录包 tmux 会话失败（不会覆盖外部同名会话）：{create_err}",
             )
-
-        sess_tok = self.tmux.get_session_token(RECORDER_TMUX_SESSION)
 
         # 3. Re-verify under millisecond lock that stop_all did NOT happen during tmux spawn!
         abort_now = False

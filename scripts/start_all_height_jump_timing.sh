@@ -134,33 +134,51 @@ printf -v LIO_COMMAND '%q ' bash -c "$LIO_BODY" bash "$DIAG_PREFIX" "$RUN_DIR"
 printf -v PCL_COMMAND '%q ' bash -c "$PCL_BODY"
 
 echo '[1/3] 启动雷达与计时版定位（LIVO TIMING 窗口）'
-run tmux new-session -d -s "$SESSION" -n main
-run tmux set-option -w -t "$SESSION:0" remain-on-exit on
-run tmux set-option -t "$SESSION" mouse on
-run tmux set-option -t "$SESSION" pane-border-status top
-run tmux set-option -t "$SESSION" pane-border-format ' #{pane_index} | #{pane_title} '
-run tmux set-environment -t "$SESSION" FASTLIVO_TIMING_DIR "$RUN_DIR"
-run tmux split-window -h -t "$SESSION:0.0"
-run tmux split-window -v -t "$SESSION:0.1"
-run tmux select-pane -t "$SESSION:0.0" -T 'Livox Driver'
-run tmux select-pane -t "$SESSION:0.1" -T 'FAST-LIVO2 TIMING'
-run tmux select-pane -t "$SESSION:0.2" -T 'PCL'
-run tmux respawn-pane -k -t "$SESSION:0.0" "$DRIVER_COMMAND"
+if "$DRY_RUN"; then
+    run tmux new-session -d -s "$SESSION" -n main
+    LIVO_TARGET="$SESSION"
+else
+    CREATED_LIVO_TOKEN=$(tmux new-session -d -s "$SESSION" -n main -P -F '#{session_id}:#{session_created}') || exit 1
+    LIVO_TARGET="${CREATED_LIVO_TOKEN%%:*}"
+    if [[ -n "${MPPI_NAV_CTL_RUN_ID:-}" ]]; then
+        tmux set-environment -t "$LIVO_TARGET" MPPI_NAV_CTL_RUN_ID "$MPPI_NAV_CTL_RUN_ID" || true
+    fi
+    echo "MPPI_CREATED_LIVO_TOKEN=${CREATED_LIVO_TOKEN}"
+fi
+run tmux set-option -w -t "${LIVO_TARGET}:0" remain-on-exit on
+run tmux set-option -t "$LIVO_TARGET" mouse on
+run tmux set-option -t "$LIVO_TARGET" pane-border-status top
+run tmux set-option -t "$LIVO_TARGET" pane-border-format ' #{pane_index} | #{pane_title} '
+run tmux set-environment -t "$LIVO_TARGET" FASTLIVO_TIMING_DIR "$RUN_DIR"
+run tmux split-window -h -t "${LIVO_TARGET}:0.0"
+run tmux split-window -v -t "${LIVO_TARGET}:0.1"
+run tmux select-pane -t "${LIVO_TARGET}:0.0" -T 'Livox Driver'
+run tmux select-pane -t "${LIVO_TARGET}:0.1" -T 'FAST-LIVO2 TIMING'
+run tmux select-pane -t "${LIVO_TARGET}:0.2" -T 'PCL'
+run tmux respawn-pane -k -t "${LIVO_TARGET}:0.0" "$DRIVER_COMMAND"
 run sleep 2
-run tmux respawn-pane -k -t "$SESSION:0.1" "$LIO_COMMAND"
+run tmux respawn-pane -k -t "${LIVO_TARGET}:0.1" "$LIO_COMMAND"
 run sleep 2
-run tmux respawn-pane -k -t "$SESSION:0.2" "$PCL_COMMAND"
-run gnome-terminal --window --title='LIVO TIMING' -- bash -c "tmux attach-session -t $SESSION"
+run tmux respawn-pane -k -t "${LIVO_TARGET}:0.2" "$PCL_COMMAND"
+if [[ "${MPPI_NAV_CTL_HEADLESS:-0}" != "1" ]]; then
+    run gnome-terminal --window --title='LIVO TIMING' -- bash -c "tmux attach-session -t $LIVO_TARGET"
+fi
 run sleep "$LIVO_WAIT_SECONDS"
 
 start_elevation
+if ! "$DRY_RUN"; then
+    CREATED_ELEV_TOKEN=$(docker inspect -f '{{.Id}}:{{.State.StartedAt}}' elevation_env 2>/dev/null || true)
+    if [[ -n "$CREATED_ELEV_TOKEN" ]]; then
+        echo "MPPI_CREATED_ELEV_TOKEN=${CREATED_ELEV_TOKEN}"
+    fi
+fi
 
 if ! "$DRY_RUN"; then
     tmux set-environment -g ROS_DOMAIN_ID "$ROS_DOMAIN_ID"
     tmux set-environment -g RMW_IMPLEMENTATION "$RMW_IMPLEMENTATION"
 fi
 echo '[3/3] 启动 HeightJump 导航（独立导航窗口）'
-run start_navigation_session height_jump "$PROJECT_ROOT"
+MPPI_NAV_CTL_NO_REPLACE=1 run start_navigation_session height_jump "$PROJECT_ROOT"
 
 if "$DRY_RUN"; then
     echo '预览结束：未启动雷达、容器或导航。'
