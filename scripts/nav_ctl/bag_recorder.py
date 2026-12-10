@@ -1,4 +1,4 @@
-"""Managed rosbag recording bound to active navigation mode, reusing nav_experiment_toolkit."""
+"""Managed rosbag recording with independent RecorderLease generation and ENOSPC-safe teardown."""
 
 from __future__ import annotations
 
@@ -9,19 +9,27 @@ import os
 from pathlib import Path
 import re
 import shlex
+import sys
 import time
 from typing import Dict, List, Optional
+import uuid
 
 from .bag_verifier import BagVerifier, format_report_text
 from .models import (
     BagVerificationReport,
     PROFILES,
     RECORDER_TMUX_SESSION,
-    ProfileSpec,
+    RecorderLease,
 )
 from .ros_probe import RosProbe
 from .state_lock import StateStore, utc_now_iso
-from .system_adapters import CommandRunner, TmuxAdapter, disk_free_gb, query_git_metadata
+from .system_adapters import (
+    CommandRunner,
+    TmuxAdapter,
+    TriState,
+    disk_free_gb,
+    query_git_metadata,
+)
 
 MIN_FREE_DISK_GB = 5.0
 WARN_FREE_DISK_GB = 10.0
@@ -38,12 +46,14 @@ BASELINE_TASK_TOPICS = (
     "/path",
     "/amcl_pose",
     "/command/cmd_twist",
+    "/command/cmd_twist_smoothed",
     "/cmd_vel",
     "/goal_pose",
     "/plan",
     "/transformed_global_plan",
     "/trajectories",
     "/navigate_to_pose/_action/status",
+    "/follow_path/_action/status",
 )
 
 
@@ -53,6 +63,7 @@ class RecordActionResult:
     code: str
     message: str
     bag_dir: Optional[str] = None
+    recorder_id: Optional[str] = None
     details: List[str] = field(default_factory=list)
     verification: Optional[BagVerificationReport] = None
 
@@ -110,6 +121,8 @@ class BagRecorderManager:
                 "/local_costmap/costmap",
                 "/global_costmap/costmap",
             ]
+        if "/command/cmd_twist_smoothed" not in task:
+            task.append("/command/cmd_twist_smoothed")
         return req, task
 
     def start_recording(
@@ -119,17 +132,32 @@ class BagRecorderManager:
         tag: Optional[str] = None,
         skip_live_preflight: bool = False,
     ) -> RecordActionResult:
-        if self.tmux.has_session(RECORDER_TMUX_SESSION):
-            state = self.store.load()
+        # 0. Pre-check tmux session tri-state OUTSIDE any lock!
+        sess_state, _, sess_err = self.tmux.probe_session(RECORDER_TMUX_SESSION)
+        if sess_state == TriState.ERROR:
+            return RecordActionResult(
+                False,
+                "TMUX_PROBE_ERROR",
+                f"无法核实录包 tmux 会话状态：{sess_err}",
+            )
+        if sess_state == TriState.PRESENT:
+            lease = self.store.load_recorder()
             return RecordActionResult(
                 False,
                 "ALREADY_RECORDING",
-                f"已有正在运行的录包会话（{RECORDER_TMUX_SESSION}，目录：{state.owned.active_bag_dir or '未知'}）。"
+                f"已有正在运行的录包会话（{RECORDER_TMUX_SESSION}，目录：{lease.bag_dir or '外部未认领'}）。"
                 "请先停止当前录包。",
             )
 
-        state = self.store.load()
-        profile_name = profile_override or state.profile
+        stack_state = self.store.load()
+        if self.store.is_stop_requested() or stack_state.phase in ("STOPPING", "FAULT"):
+            return RecordActionResult(
+                False,
+                "STACK_STOPPING_OR_FAULT",
+                f"当前导航栈处于 {stack_state.phase}（或正在停止），拒绝新建录包。",
+            )
+
+        profile_name = profile_override or stack_state.profile
         if not profile_name:
             return RecordActionResult(
                 False,
@@ -164,13 +192,14 @@ class BagRecorderManager:
             req_topics = list(BASELINE_REQUIRED_TOPICS)
             task_topics = list(BASELINE_TASK_TOPICS)
 
-        # Preflight check: verify required streams are discovered AND core continuous streams have frames!
+        # Preflight check OUTSIDE locks
         if not skip_live_preflight:
             core_continuous = ["/aft_mapped_to_init", "/tf"]
             if spec.is_25d:
                 core_continuous.extend(["/cloud_registered", "/elevation_mapping_node/elevation_map"])
             snap = self.ros_probe.snapshot(
                 sample_topics=core_continuous,
+                topic_age_limits=dict(spec.required_live_topic_limits),
                 sample_window_s=1.2,
                 check_lifecycle=False,
             )
@@ -181,7 +210,6 @@ class BagRecorderManager:
                     f"录包前 ROS 图预检失败：{snap.error}",
                 )
             discovered_set = set(snap.discovered_topics)
-            # HeightJump does not publish /height_obstacle_layer/height_difference_map
             mandatory_discovered = [
                 t
                 for t in req_topics
@@ -220,7 +248,40 @@ class BagRecorderManager:
         git_sha, git_dirty = query_git_metadata(self.project_root, self.runner)
         all_topics = list(dict.fromkeys(req_topics + task_topics))
 
+        # 1. Claim RecorderLease under millisecond lock ONLY (no subprocess inside lock!)
+        my_rec_id = uuid.uuid4().hex
+        with self.store.recorder_short_lock():
+            cur_stack = self.store.load()
+            if self.store.is_stop_requested() or cur_stack.phase in ("STOPPING", "FAULT"):
+                return RecordActionResult(
+                    False,
+                    "STACK_STOPPING_OR_FAULT",
+                    "启动录包前检测到导航栈正在停机或处于故障态，已中止新建录包。",
+                )
+            prev_lease = self.store.load_recorder()
+            if prev_lease.active and not prev_lease.stopping:
+                return RecordActionResult(
+                    False,
+                    "ALREADY_RECORDING",
+                    f"已有活跃受管录包租约（recorder_id={prev_lease.recorder_id}）。",
+                )
+            new_gen = prev_lease.generation + 1
+            lease = RecorderLease(
+                active=True,
+                generation=new_gen,
+                recorder_id=my_rec_id,
+                tmux_session=RECORDER_TMUX_SESSION,
+                session_token=None,
+                bag_dir=str(bag_dir),
+                profile=spec.name,
+                started_at=utc_now_iso(),
+                stopping=False,
+            )
+            self.store.save_recorder(lease)
+
         manifest: Dict[str, object] = {
+            "recorder_id": my_rec_id,
+            "recorder_generation": new_gen,
             "bag_name": bag_name,
             "bag_dir": str(bag_dir),
             "profile": spec.name,
@@ -228,13 +289,13 @@ class BagRecorderManager:
             "params_file": str(
                 self.project_root / "src/fishbot_navigation2/config" / spec.params_file
             ),
-            "livo_mode": state.livo_mode,
-            "livo_build_id": state.livo_build_id,
+            "livo_mode": stack_state.livo_mode,
+            "livo_build_id": stack_state.livo_build_id,
             "git_sha": git_sha,
             "git_dirty": git_dirty,
             "ros_domain_id": self.ros_domain_id,
             "rmw_implementation": self.rmw_implementation,
-            "started_at": utc_now_iso(),
+            "started_at": lease.started_at,
             "stopped_at": None,
             "clean_stop": None,
             "required_topics": req_topics,
@@ -244,7 +305,7 @@ class BagRecorderManager:
             json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
         )
 
-        # Launch ros2 bag record inside managed tmux session
+        # 2. Launch tmux session OUTSIDE lock!
         install_setup = self.project_root / "install" / "setup.bash"
         setup_chain = "source /opt/ros/humble/setup.bash"
         if install_setup.is_file():
@@ -256,57 +317,78 @@ class BagRecorderManager:
             f"export RMW_IMPLEMENTATION={shlex.quote(self.rmw_implementation)} && "
             f"exec ros2 bag record --include-hidden-topics --output {shlex.quote(str(bag_dir))} {topics_quoted}"
         )
-
-        with self.store.short_lock():
-            cur = self.store.load()
-            if self.tmux.has_session(RECORDER_TMUX_SESSION):
-                return RecordActionResult(False, "ALREADY_RECORDING", "录包会话刚被并发启动。")
-            t_res = self.runner.run(
-                [
-                    "tmux",
-                    "new-session",
-                    "-d",
-                    "-s",
-                    RECORDER_TMUX_SESSION,
-                    "-n",
-                    "recorder",
-                    f"bash -lc {shlex.quote(rec_cmd)}",
-                ],
-                timeout=5.0,
+        t_res = self.runner.run(
+            [
+                "tmux",
+                "new-session",
+                "-d",
+                "-s",
+                RECORDER_TMUX_SESSION,
+                "-n",
+                "recorder",
+                f"bash -lc {shlex.quote(rec_cmd)}",
+            ],
+            timeout=5.0,
+        )
+        if t_res.returncode != 0:
+            self._clear_lease_if_matches(my_rec_id)
+            return RecordActionResult(
+                False,
+                "RECORDER_START_FAILED",
+                f"启动录包 tmux 会话失败({t_res.returncode}): {(t_res.stderr or t_res.stdout).strip()}",
             )
-            if t_res.returncode != 0:
-                return RecordActionResult(
-                    False,
-                    "RECORDER_START_FAILED",
-                    f"启动录包 tmux 会话失败({t_res.returncode}): {(t_res.stderr or t_res.stdout).strip()}",
-                )
-            cur.owned.recorder_tmux_session = RECORDER_TMUX_SESSION
-            cur.owned.active_bag_dir = str(bag_dir)
-            self.store.save(cur)
 
-        # Brief check that session stayed alive and bag folder began initializing
-        time.sleep(0.8)
+        sess_tok = self.tmux.get_session_token(RECORDER_TMUX_SESSION)
+
+        # 3. Re-verify under millisecond lock that stop_all did NOT happen during tmux spawn!
+        abort_now = False
+        with self.store.recorder_short_lock():
+            cur_stack = self.store.load()
+            cur_lease = self.store.load_recorder()
+            if (
+                self.store.is_stop_requested()
+                or cur_stack.phase == "STOPPING"
+                or cur_lease.recorder_id != my_rec_id
+                or cur_lease.stopping
+            ):
+                abort_now = True
+            else:
+                cur_lease.session_token = sess_tok
+                self.store.save_recorder(cur_lease)
+
+        if abort_now:
+            self.tmux.stop_session(
+                RECORDER_TMUX_SESSION, expected_token=sess_tok, grace_seconds=2.0
+            )
+            self._clear_lease_if_matches(my_rec_id)
+            return RecordActionResult(
+                False,
+                "INTERRUPTED_BY_STOP",
+                "录包启动瞬间收到全栈停止请求，已自动回撤新录包会话。",
+            )
+
+        time.sleep(0.5)
         if not self.tmux.has_session(RECORDER_TMUX_SESSION):
-            with self.store.short_lock():
-                cur = self.store.load()
-                cur.owned.recorder_tmux_session = None
-                self.store.save(cur)
+            self._clear_lease_if_matches(my_rec_id)
             return RecordActionResult(
                 False,
                 "RECORDER_EXITED_EARLY",
                 "ros2 bag record 启动后立即退出，请检查 ROS 环境与输出目录权限。",
             )
 
-        # Copy manifest inside bag_dir once created by ros2 bag record
-        for _ in range(15):
+        for _ in range(12):
             if bag_dir.is_dir():
-                (bag_dir / "run_manifest.json").write_text(
-                    json.dumps(manifest, indent=2, ensure_ascii=False) + "\n",
-                    encoding="utf-8",
-                )
+                try:
+                    (bag_dir / "run_manifest.json").write_text(
+                        json.dumps(manifest, indent=2, ensure_ascii=False) + "\n",
+                        encoding="utf-8",
+                    )
+                except OSError:
+                    pass
                 break
-            time.sleep(0.2)
+            time.sleep(0.15)
 
+        details.append(f"录包租约 ID：{my_rec_id} (gen={new_gen})")
         details.append(f"录包目录：{bag_dir}")
         details.append(f"元数据清单：{manifest_path}")
         return RecordActionResult(
@@ -314,59 +396,146 @@ class BagRecorderManager:
             "RECORDING_STARTED",
             f"已启动受管录包（模式：{spec.label}，会话：{RECORDER_TMUX_SESSION}）。",
             bag_dir=str(bag_dir),
+            recorder_id=my_rec_id,
             details=details,
         )
 
-    def stop_recording(self, *, flush_timeout_s: float = 15.0) -> RecordActionResult:
-        with self.store.short_lock():
-            state = self.store.load()
-            owned_sess = state.owned.recorder_tmux_session
-            bag_dir_str = state.owned.active_bag_dir
+    def notify_stack_stopping_best_effort(self, tail_delay_s: float = 0.35) -> Optional[str]:
+        """Idempotent, exception-proof async stop & verify notification invoked by StackManager.stop().
 
-        session_live = self.tmux.has_session(RECORDER_TMUX_SESSION)
-        if not owned_sess and not session_live:
-            return RecordActionResult(False, "NOT_RECORDING", "当前没有正在运行的受管录包。")
-        if session_live and owned_sess != RECORDER_TMUX_SESSION:
+        NEVER raises an exception (even under ENOSPC or tmux failure) and NEVER blocks stack teardown.
+        """
+        try:
+            lease = self.store.load_recorder()
+            if not lease.active or not lease.recorder_id or not lease.tmux_session:
+                return None
+
+            st, cur_tok, _ = self.tmux.probe_session(lease.tmux_session)
+            if st != TriState.PRESENT:
+                if st == TriState.ABSENT:
+                    self._clear_lease_if_matches(lease.recorder_id)
+                return None
+            if lease.session_token and cur_tok and cur_tok != lease.session_token:
+                return f"检测到同名录包会话 {lease.tmux_session} 身份不匹配，跳过自动停录"
+
+            try:
+                with self.store.recorder_short_lock():
+                    cur = self.store.load_recorder()
+                    if cur.recorder_id == lease.recorder_id:
+                        cur.stopping = True
+                        self.store.save_recorder(cur)
+            except Exception:
+                pass
+
+            if tail_delay_s > 0:
+                time.sleep(min(tail_delay_s, 0.5))
+
+            self.tmux.send_sigint(lease.tmux_session)
+
+            bg_log = self.store.logs_dir / f"bag_finalize_{lease.recorder_id[:8]}.log"
+            scripts_dir = str(self.project_root / "scripts")
+            env = os.environ.copy()
+            env["PYTHONPATH"] = (
+                f"{scripts_dir}:{env['PYTHONPATH']}" if env.get("PYTHONPATH") else scripts_dir
+            )
+            self.runner.spawn_detached(
+                [
+                    sys.executable,
+                    "-m",
+                    "nav_ctl.cli",
+                    "_finalize-bag-bg",
+                    "--recorder-id",
+                    lease.recorder_id,
+                    "--session",
+                    lease.tmux_session,
+                    "--bag-dir",
+                    lease.bag_dir or "",
+                ],
+                env=env,
+                cwd=self.project_root,
+                log_file=bg_log,
+            )
+            return (
+                f"已向受管录包 (id={lease.recorder_id[:8]}) 发送 SIGINT 并在后台独立落盘+三栏验包"
+                + (f"（目录：{lease.bag_dir}）" if lease.bag_dir else "")
+            )
+        except Exception as exc:
+            return f"录包后台收尾触发异常（未影响导航停栈，请手动执行 record stop）：{exc}"
+
+    def stop_recording(
+        self, *, adopt_legacy: bool = False, flush_timeout_s: float = 15.0
+    ) -> RecordActionResult:
+        lease = self.store.load_recorder()
+        st, cur_tok, err = self.tmux.probe_session(RECORDER_TMUX_SESSION)
+        if st == TriState.ERROR:
             return RecordActionResult(
-                False,
-                "UNCLAIMED_RECORDER",
-                f"检测到外部启动的同名会话 {RECORDER_TMUX_SESSION}（非本工具认领），拒绝盲目终止。",
+                False, "TMUX_PROBE_ERROR", f"检查录包会话状态失败：{err}"
             )
 
-        if session_live:
+        if not lease.active and st == TriState.ABSENT:
+            return RecordActionResult(False, "NOT_RECORDING", "当前没有正在运行的受管录包。")
+
+        if st == TriState.PRESENT:
+            token_mismatch = bool(
+                lease.session_token and cur_tok and cur_tok != lease.session_token
+            )
+            if (not lease.active or token_mismatch) and not adopt_legacy:
+                return RecordActionResult(
+                    False,
+                    "UNCLAIMED_RECORDER",
+                    f"检测到外部启动的同名会话 {RECORDER_TMUX_SESSION}（非本次租约认领），拒绝盲目终止；"
+                    "如需显式接管，请加 --adopt-legacy。",
+                )
             self.tmux.send_sigint(RECORDER_TMUX_SESSION)
 
+        rec_id = lease.recorder_id or "adopted_legacy"
+        bag_dir_str = lease.bag_dir
         clean_exit = self._wait_for_recorder_exit(
             RECORDER_TMUX_SESSION, timeout_s=flush_timeout_s
         )
-
-        with self.store.short_lock():
-            cur = self.store.load()
-            cur.owned.recorder_tmux_session = None
-            cur.owned.active_bag_dir = None
-            self.store.save(cur)
-
-        return self.finalize_and_verify_bag(
-            Path(bag_dir_str) if bag_dir_str else None, clean_stop=clean_exit
+        return self.finalize_by_recorder_id(
+            expected_recorder_id=rec_id,
+            bag_dir=Path(bag_dir_str) if bag_dir_str else None,
+            clean_stop=clean_exit,
         )
 
-    def finalize_and_verify_bag(
-        self, bag_dir: Optional[Path], *, clean_stop: bool
+    def finalize_by_recorder_id(
+        self,
+        *,
+        expected_recorder_id: str,
+        bag_dir: Optional[Path],
+        clean_stop: bool,
     ) -> RecordActionResult:
+        """Finalize manifest & 3-column check bound to `expected_recorder_id`.
+
+        - Never clears a newer recorder lease (`cur.recorder_id != expected_recorder_id`).
+        - If `!clean_stop` (recorder still hung), retains lease ownership so retry `record stop` works!
+        """
         details: List[str] = []
-        if not clean_stop:
+        if clean_stop:
+            self._clear_lease_if_matches(expected_recorder_id)
+        else:
             details.append(
-                "警告：录包进程在超时时间内未自行退出，已保留现场数据并标记为不完整停录（未强制删除数据）。"
+                "警告：录包进程在超时时间内未退出，已保留现场数据与租约所有权（可再次执行 record stop 重试）并标记为不完整停录。"
             )
+            try:
+                with self.store.recorder_short_lock():
+                    cur = self.store.load_recorder()
+                    if cur.recorder_id == expected_recorder_id:
+                        cur.stopping = True
+                        self.store.save_recorder(cur)
+            except OSError:
+                pass
+
         if bag_dir is None or not bag_dir.exists():
             return RecordActionResult(
                 False,
                 "BAG_DIR_MISSING",
                 f"停录后未找到包目录：{bag_dir}",
+                recorder_id=expected_recorder_id,
                 details=details,
             )
 
-        # Update manifest both sidecar & inside bag_dir
         sidecar = bag_dir.parent / f"{bag_dir.name}.manifest.json"
         manifest_in_bag = bag_dir / "run_manifest.json"
         manifest_data: Dict[str, object] = {}
@@ -377,41 +546,74 @@ class BagRecorderManager:
                     break
                 except Exception:
                     pass
+        # Guard against overwriting manifest if directory somehow belongs to another recorder_id
+        rec_in_manifest = manifest_data.get("recorder_id")
+        if (
+            rec_in_manifest
+            and expected_recorder_id != "adopted_legacy"
+            and rec_in_manifest != expected_recorder_id
+        ):
+            return RecordActionResult(
+                False,
+                "RECORDER_GENERATION_MISMATCH",
+                f"包目录租约 ({rec_in_manifest}) 与当前收尾租约 ({expected_recorder_id}) 不一致，跳过覆盖。",
+                bag_dir=str(bag_dir),
+                recorder_id=expected_recorder_id,
+            )
+
         manifest_data["stopped_at"] = utc_now_iso()
         manifest_data["clean_stop"] = clean_stop
         serialized = json.dumps(manifest_data, indent=2, ensure_ascii=False) + "\n"
-        manifest_in_bag.write_text(serialized, encoding="utf-8")
-        if sidecar.is_file():
-            sidecar.write_text(serialized, encoding="utf-8")
+        try:
+            manifest_in_bag.write_text(serialized, encoding="utf-8")
+            if sidecar.is_file():
+                sidecar.write_text(serialized, encoding="utf-8")
+        except OSError as exc:
+            details.append(f"写入 manifest 停录状态失败：{exc}")
 
         report = self.verifier.verify(bag_dir)
         text_report = format_report_text(report)
-        (bag_dir / "bag_check_report.json").write_text(
-            json.dumps(report.to_dict(), indent=2, ensure_ascii=False) + "\n",
-            encoding="utf-8",
-        )
-        (bag_dir / "bag_check_report.txt").write_text(text_report + "\n", encoding="utf-8")
-        details.append(text_report)
+        try:
+            (bag_dir / "bag_check_report.json").write_text(
+                json.dumps(report.to_dict(), indent=2, ensure_ascii=False) + "\n",
+                encoding="utf-8",
+            )
+            (bag_dir / "bag_check_report.txt").write_text(
+                text_report + "\n", encoding="utf-8"
+            )
+        except OSError as exc:
+            details.append(f"保存验包报告文件失败（可能磁盘已满）：{exc}")
 
-        overall_ok = (
-            clean_stop
-            and report.file_integrity.verdict == "PASS"
-            and report.data_analyzability.verdict in ("PASS", "WARN")
-            and report.anomaly_scan.verdict != "FAIL"
-        )
+        details.append(text_report)
+        overall_ok = clean_stop and not report.has_failure()
         return RecordActionResult(
             overall_ok,
             "BAG_VERIFIED" if overall_ok else "BAG_ISSUES_FOUND",
             f"录包已停止并完成三栏自动体检（目录：{bag_dir}）。",
             bag_dir=str(bag_dir),
+            recorder_id=expected_recorder_id,
             details=details,
             verification=report,
         )
 
+    def _clear_lease_if_matches(self, expected_recorder_id: str) -> None:
+        try:
+            with self.store.recorder_short_lock():
+                cur = self.store.load_recorder()
+                if (
+                    expected_recorder_id == "adopted_legacy"
+                    or cur.recorder_id == expected_recorder_id
+                ):
+                    self.store.save_recorder(RecorderLease(generation=cur.generation))
+        except OSError:
+            pass
+
     def _wait_for_recorder_exit(self, session: str, timeout_s: float) -> bool:
-        deadline = time.monotonic() + max(1.0, timeout_s)
+        deadline = time.monotonic() + max(0.5, timeout_s)
         while time.monotonic() < deadline:
-            if not self.tmux.has_session(session):
+            st, _, _ = self.tmux.probe_session(session)
+            if st == TriState.ABSENT:
                 return True
             time.sleep(0.2)
-        return not self.tmux.has_session(session)
+        st_final, _, _ = self.tmux.probe_session(session)
+        return st_final == TriState.ABSENT

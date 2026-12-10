@@ -18,6 +18,7 @@ ELEVATION_REQUIRED_TOPICS=(
 # explicit recording list so rosbag discovery can subscribe when they appear.
 ELEVATION_TASK_TOPICS=(
   /command/cmd_twist
+  /command/cmd_twist_smoothed
   /cmd_vel
   /goal_pose
   /plan

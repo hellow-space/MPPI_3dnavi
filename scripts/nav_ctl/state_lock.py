@@ -1,4 +1,4 @@
-"""Private runtime directory, short-lived non-inheritable locks, and stop signaling."""
+"""Private runtime directory, short-lived non-inheritable locks, and decoupled state stores."""
 
 from __future__ import annotations
 
@@ -9,9 +9,10 @@ import json
 import os
 from pathlib import Path
 import tempfile
-from typing import Iterator, Optional
+import time
+from typing import Any, Dict, Iterator, Optional
 
-from .models import RuntimeState
+from .models import RecorderLease, RuntimeState
 
 
 def utc_now_iso() -> str:
@@ -37,7 +38,10 @@ def resolve_runtime_dir(override: Optional[str | Path] = None) -> Path:
         base.chmod(0o700)
     except OSError:
         pass
-    (base / "logs").mkdir(parents=True, exist_ok=True)
+    try:
+        (base / "logs").mkdir(parents=True, exist_ok=True)
+    except OSError:
+        pass
     return base
 
 
@@ -45,48 +49,96 @@ class LockBusyError(RuntimeError):
     """Raised when a short state-transition lock is currently held by another transition."""
 
 
+def _acquire_cloexec_flock(lock_path: Path, timeout_s: float) -> int:
+    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_CLOEXEC", 0)
+    fd = os.open(str(lock_path), flags, 0o600)
+    old_fd_flags = fcntl.fcntl(fd, fcntl.F_GETFD)
+    fcntl.fcntl(fd, fcntl.F_SETFD, old_fd_flags | fcntl.FD_CLOEXEC)
+
+    deadline = time.monotonic() + max(0.0, timeout_s)
+    while True:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return fd
+        except BlockingIOError:
+            if time.monotonic() >= deadline:
+                os.close(fd)
+                raise LockBusyError(
+                    f"另一个状态切换正在进行中（锁：{lock_path}），请稍后重试。"
+                )
+            time.sleep(0.04)
+
+
+def _atomic_write_json(target: Path, data: Dict[str, Any]) -> None:
+    payload = json.dumps(data, indent=2, ensure_ascii=False) + "\n"
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{target.name}.", suffix=".tmp", dir=str(target.parent)
+    )
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_name, target)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
 class StateStore:
-    """Manages atomic state JSON, short-lived transition locks, and interruptible stop flags."""
+    """Manages atomic stack & recorder JSON states, short locks, teardown lock, and stop flags."""
 
     def __init__(self, runtime_dir: Optional[str | Path] = None) -> None:
         self.runtime_dir = resolve_runtime_dir(runtime_dir)
         self.state_path = self.runtime_dir / "runtime_state.json"
+        self.recorder_state_path = self.runtime_dir / "recorder_state.json"
         self.lock_path = self.runtime_dir / "transition.lock"
+        self.recorder_lock_path = self.runtime_dir / "recorder.lock"
+        self.teardown_lock_path = self.runtime_dir / "teardown.lock"
         self.stop_flag_path = self.runtime_dir / "stop_requested.flag"
         self.logs_dir = self.runtime_dir / "logs"
 
     @contextmanager
-    def short_lock(self, blocking_timeout_s: float = 1.5) -> Iterator[None]:
-        """Acquire a short-lived non-inheritable (O_CLOEXEC) lock around state mutations only."""
-        import time
-
-        flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_CLOEXEC", 0)
-        fd = os.open(str(self.lock_path), flags, 0o600)
-        # Explicitly enforce FD_CLOEXEC so spawned daemons/recorders never inherit the lock.
-        old_fd_flags = fcntl.fcntl(fd, fcntl.F_GETFD)
-        fcntl.fcntl(fd, fcntl.F_SETFD, old_fd_flags | fcntl.FD_CLOEXEC)
-
-        deadline = time.monotonic() + max(0.0, blocking_timeout_s)
-        acquired = False
+    def short_lock(self, blocking_timeout_s: float = 2.0) -> Iterator[None]:
+        """Millisecond-level non-inheritable lock for stack state transitions ONLY."""
+        fd = _acquire_cloexec_flock(self.lock_path, blocking_timeout_s)
         try:
-            while True:
-                try:
-                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    acquired = True
-                    break
-                except BlockingIOError:
-                    if time.monotonic() >= deadline:
-                        raise LockBusyError(
-                            f"另一个启停状态切换正在进行中（锁：{self.lock_path}），请稍后重试。"
-                        )
-                    time.sleep(0.05)
             yield
         finally:
-            if acquired:
-                try:
-                    fcntl.flock(fd, fcntl.LOCK_UN)
-                except OSError:
-                    pass
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            os.close(fd)
+
+    @contextmanager
+    def recorder_short_lock(self, blocking_timeout_s: float = 2.0) -> Iterator[None]:
+        """Independent millisecond-level lock for recorder lease mutations ONLY."""
+        fd = _acquire_cloexec_flock(self.recorder_lock_path, blocking_timeout_s)
+        try:
+            yield
+        finally:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            os.close(fd)
+
+    @contextmanager
+    def teardown_lock(self, blocking_timeout_s: float = 35.0) -> Iterator[None]:
+        """Serializes concurrent `stop()` invocations so a 2nd `stop` joins the active teardown."""
+        fd = _acquire_cloexec_flock(self.teardown_lock_path, blocking_timeout_s)
+        try:
+            yield
+        finally:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
             os.close(fd)
 
     def load(self) -> RuntimeState:
@@ -98,44 +150,48 @@ class StateStore:
                 return RuntimeState()
             return RuntimeState.from_dict(raw)
         except (OSError, json.JSONDecodeError, TypeError, ValueError):
-            # Corrupt or stale state file must never crash status/stop; treat as empty state.
             return RuntimeState()
 
     def save(self, state: RuntimeState) -> None:
         state.updated_at = utc_now_iso()
-        payload = json.dumps(state.to_dict(), indent=2, ensure_ascii=False) + "\n"
-        fd, tmp_name = tempfile.mkstemp(
-            prefix=".runtime_state.", suffix=".tmp", dir=str(self.runtime_dir)
-        )
+        _atomic_write_json(self.state_path, state.to_dict())
+
+    def load_recorder(self) -> RecorderLease:
+        if not self.recorder_state_path.is_file():
+            return RecorderLease()
         try:
-            os.fchmod(fd, 0o600)
-            with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                handle.write(payload)
-                handle.flush()
-                os.fsync(handle.fileno())
-            os.replace(tmp_name, self.state_path)
-        except Exception:
-            try:
-                os.unlink(tmp_name)
-            except OSError:
-                pass
-            raise
+            raw = json.loads(self.recorder_state_path.read_text(encoding="utf-8"))
+            if not isinstance(raw, dict):
+                return RecorderLease()
+            return RecorderLease.from_dict(raw)
+        except (OSError, json.JSONDecodeError, TypeError, ValueError):
+            return RecorderLease()
+
+    def save_recorder(self, lease: RecorderLease) -> None:
+        lease.updated_at = utc_now_iso()
+        _atomic_write_json(self.recorder_state_path, lease.to_dict())
 
     def request_stop(self, reason: str = "user_stop") -> None:
-        """Atomically signal any in-flight start sequence to abort immediately."""
-        payload = json.dumps({"requested_at": utc_now_iso(), "reason": reason}) + "\n"
-        fd, tmp_name = tempfile.mkstemp(
-            prefix=".stop_flag.", suffix=".tmp", dir=str(self.runtime_dir)
-        )
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(payload)
-            handle.flush()
-        os.replace(tmp_name, self.stop_flag_path)
+        """Best-effort stop signal (survives even if disk is nearly full by falling back to touch)."""
+        try:
+            _atomic_write_json(
+                self.stop_flag_path, {"requested_at": utc_now_iso(), "reason": reason}
+            )
+        except OSError:
+            try:
+                fd = os.open(
+                    str(self.stop_flag_path),
+                    os.O_CREAT | os.O_WRONLY | os.O_TRUNC | getattr(os, "O_CLOEXEC", 0),
+                    0o600,
+                )
+                os.close(fd)
+            except OSError:
+                pass
 
     def clear_stop_request(self) -> None:
         try:
             self.stop_flag_path.unlink()
-        except FileNotFoundError:
+        except OSError:
             pass
 
     def is_stop_requested(self) -> bool:

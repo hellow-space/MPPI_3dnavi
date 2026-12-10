@@ -1,5 +1,6 @@
-"""Check mode selection and shutdown through the four public scripts."""
+"""Check mode selection, unified arbitration, and shutdown through the four public scripts."""
 
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -7,7 +8,8 @@ import tempfile
 import unittest
 
 
-SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+SCRIPTS = PROJECT_ROOT / "scripts"
 PROFILES = ("height_jump", "height_obstacle")
 
 
@@ -16,34 +18,155 @@ class HeightStackTest(unittest.TestCase):
         for profile in PROFILES:
             with self.subTest(profile=profile):
                 result = subprocess.run(
-                    [SCRIPTS / f"start_all_{profile}.sh", "--dry-run"], cwd="/",
-                    check=True, capture_output=True, text=True)
-                commands = [line for line in result.stdout.splitlines()
-                            if line.startswith("[预览]")]
-                stages = ["start_livo.sh", "raw_elevation.launch.py", f"start_navigation_session {profile} "]
-                self.assertEqual([stage for command in commands for stage in stages if stage in command],
-                                 stages)
+                    [SCRIPTS / f"start_all_{profile}.sh", "--dry-run"],
+                    cwd="/",
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                )
+                commands = [
+                    line for line in result.stdout.splitlines() if line.startswith("[预览]")
+                ]
+                stages = [
+                    "start_livo.sh",
+                    "raw_elevation.launch.py",
+                    f"start_navigation_session {profile} ",
+                ]
+                self.assertEqual(
+                    [stage for command in commands for stage in stages if stage in command],
+                    stages,
+                )
 
-    def test_stop_finishes_cleanup_after_docker_failure(self):
+    def test_stop_does_not_kill_unclaimed_shared_container(self):
+        """Ordinary stop_all_height_*.sh must NOT blindly stop an unclaimed elevation_env container."""
         with tempfile.TemporaryDirectory() as tmp:
-            fake_bin = Path(tmp)
-            for name, status in (("bash", 0), ("docker", 1), ("tmux", 1)):
-                command = fake_bin / name
-                command.write_text(f'#!/bin/sh\necho "{name} $*" >> "$CALL_LOG"\nexit {status}\n')
-                command.chmod(0o755)
-            log = fake_bin / "calls"
-            env = dict(os.environ, PATH=tmp + os.pathsep + os.environ["PATH"], CALL_LOG=str(log))
+            tmp_path = Path(tmp)
+            fake_bin = tmp_path / "bin"
+            fake_bin.mkdir()
+            state_dir = tmp_path / "state"
+            state_dir.mkdir()
+            log = tmp_path / "calls"
+            log.write_text("")
+
+            (fake_bin / "docker").write_text(
+                '#!/bin/sh\n'
+                'echo "docker $*" >> "$CALL_LOG"\n'
+                'if [ "$1" = "inspect" ]; then printf "true\\text_cid:1\\n"; exit 0; fi\n'
+                'exit 0\n'
+            )
+            (fake_bin / "tmux").write_text(
+                '#!/bin/sh\n'
+                'echo "tmux $*" >> "$CALL_LOG"\n'
+                'exit 1\n'
+            )
+            (fake_bin / "docker").chmod(0o755)
+            (fake_bin / "tmux").chmod(0o755)
+
+            env = dict(
+                os.environ,
+                PATH=str(fake_bin) + os.pathsep + os.environ["PATH"],
+                CALL_LOG=str(log),
+                MPPI_NAV_CTL_STATE_DIR=str(state_dir),
+                ROS_DOMAIN_ID="94",
+                RMW_IMPLEMENTATION="rmw_fastrtps_cpp",
+            )
             for profile in PROFILES:
                 with self.subTest(profile=profile):
                     log.write_text("")
+                    res = subprocess.run(
+                        ["/bin/bash", str(SCRIPTS / f"stop_all_{profile}.sh")],
+                        cwd="/",
+                        env=env,
+                        capture_output=True,
+                        text=True,
+                    )
+                    self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+                    calls = log.read_text().splitlines()
+                    self.assertFalse(
+                        any(c.startswith("docker stop") for c in calls),
+                        f"Unclaimed container was stopped! calls={calls}",
+                    )
+
+    def test_stop_finishes_cleanup_after_docker_failure_and_retains_claim(self):
+        """When resources ARE claimed, docker stop failure still cleans LIVO, exits 1, and retains failed container claim."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            fake_bin = tmp_path / "bin"
+            fake_bin.mkdir()
+            livo_dir = tmp_path / "livo"
+            livo_dir.mkdir()
+            log = tmp_path / "calls"
+
+            (livo_dir / "stop_livo.sh").write_text(
+                '#!/bin/sh\necho "stop_livo.sh" >> "$CALL_LOG"\nexit 0\n'
+            )
+            (livo_dir / "stop_livo.sh").chmod(0o755)
+
+            # docker inspect reports running; docker stop fails with rc=1!
+            (fake_bin / "docker").write_text(
+                '#!/bin/sh\n'
+                'echo "docker $*" >> "$CALL_LOG"\n'
+                'if [ "$1" = "inspect" ]; then printf "true\\tcid_1:started\\n"; exit 0; fi\n'
+                'exit 1\n'
+            )
+            # tmux reports absent after stop_livo
+            (fake_bin / "tmux").write_text(
+                '#!/bin/sh\n'
+                'echo "tmux $*" >> "$CALL_LOG"\n'
+                'exit 1\n'
+            )
+            (fake_bin / "docker").chmod(0o755)
+            (fake_bin / "tmux").chmod(0o755)
+
+            for profile in PROFILES:
+                with self.subTest(profile=profile):
+                    state_dir = tmp_path / f"state_{profile}"
+                    state_dir.mkdir()
+                    (state_dir / "runtime_state.json").write_text(
+                        json.dumps(
+                            {
+                                "phase": "READY",
+                                "generation": 1,
+                                "profile": profile,
+                                "owned": {
+                                    "nav_tmux_session": f"mppi_nav_{profile}",
+                                    "nav_session_token": "$1:100",
+                                    "started_elevation_container": True,
+                                    "elevation_container_token": "cid_1:started",
+                                    "livo_tmux_session": "livo_system",
+                                    "livo_session_token": "$2:100",
+                                },
+                            }
+                        ),
+                        encoding="utf-8",
+                    )
+                    log.write_text("")
+                    env = dict(
+                        os.environ,
+                        PATH=str(fake_bin) + os.pathsep + os.environ["PATH"],
+                        CALL_LOG=str(log),
+                        MPPI_NAV_CTL_STATE_DIR=str(state_dir),
+                        MPPI_LIVO_SCRIPT_DIR=str(livo_dir),
+                        ROS_DOMAIN_ID="94",
+                        RMW_IMPLEMENTATION="rmw_fastrtps_cpp",
+                    )
                     result = subprocess.run(
-                        ["/bin/bash", SCRIPTS / f"stop_all_{profile}.sh"], cwd="/",
-                        env=env, capture_output=True, text=True)
+                        ["/bin/bash", str(SCRIPTS / f"stop_all_{profile}.sh")],
+                        cwd="/",
+                        env=env,
+                        capture_output=True,
+                        text=True,
+                    )
                     self.assertEqual(result.returncode, 1)
                     calls = log.read_text().splitlines()
-                    self.assertEqual(len(calls), 5)
-                    self.assertEqual(calls[0], f"tmux has-session -t mppi_nav_{profile}")
-                    self.assertEqual(calls[1], "docker stop --timeout 10 elevation_env")
-                    self.assertTrue(calls[2].endswith("/stop_livo.sh"))
-                    self.assertEqual(calls[3:], [f"tmux has-session -t =mppi_nav_{profile}",
-                                                 "tmux has-session -t =livo_system"])
+                    self.assertTrue(any("docker stop --timeout 10 elevation_env" in c for c in calls))
+                    self.assertTrue(any("tmux has-session -t =livo_system" in c for c in calls))
+                    saved = json.loads((state_dir / "runtime_state.json").read_text(encoding="utf-8"))
+                    self.assertEqual(saved["phase"], "FAULT")
+                    self.assertTrue(saved["owned"]["started_elevation_container"])
+                    self.assertIsNone(saved["owned"]["nav_tmux_session"])
+                    self.assertIsNone(saved["owned"]["livo_tmux_session"])
+
+
+if __name__ == "__main__":
+    unittest.main()

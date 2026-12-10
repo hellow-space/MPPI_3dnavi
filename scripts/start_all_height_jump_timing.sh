@@ -6,9 +6,9 @@
 # 等待时间仅用于错开启动，不代表节点已经就绪。
 set -eo pipefail
 
-PROJECT_ROOT=/home/nvidia/MPPI_3dnavi
+PROJECT_ROOT="${MPPI_PROJECT_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
 SESSION=livo_system_timing
-DIAG_PREFIX=/home/nvidia/.cache/fastlivo_timing_install/on_optimized_0b4da33
+DIAG_PREFIX="${MPPI_FASTLIVO_TIMING_PREFIX:-/home/nvidia/.cache/fastlivo_timing_install/on_optimized_0b4da33}"
 EXPECTED_SOURCE_COMMIT=0b4da33843cd74593fc5df0dafc9fc848ece343a
 TIMING_ROOT=${FASTLIVO_TIMING_DIR:-/home/nvidia/fastlivo_timing}
 LIVO_WAIT_SECONDS=${LIVO_WAIT_SECONDS:-5}
@@ -27,6 +27,14 @@ fi
 if [[ ! $LIVO_WAIT_SECONDS =~ ^[0-9]+$ || ! $ELEVATION_WAIT_SECONDS =~ ^[0-9]+$ ]]; then
     echo '等待时间必须是非负整数（秒）。' >&2
     exit 1
+fi
+
+# 外部直接执行时先经由 nav_ctl 统一仲裁（避免绕过状态锁与 GID 唯一发布权检查）；
+# 当由 StackManager 作为子后端拉起时（MPPI_NAV_CTL_INTERNAL_BACKEND=1），直接执行底层流程避免父子重复取锁。
+if ! "$DRY_RUN" && [[ "${MPPI_NAV_CTL_INTERNAL_BACKEND:-0}" != "1" ]]; then
+    exec "$PROJECT_ROOT/scripts/nav_ctl.sh" start height_jump --livo timing \
+        --livo-wait "$LIVO_WAIT_SECONDS" \
+        --elevation-wait "$ELEVATION_WAIT_SECONDS"
 fi
 
 for dependency in gnome-terminal tmux docker; do

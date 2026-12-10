@@ -17,7 +17,12 @@ class ProfileSpec:
     recording_profile: str  # "elevation" | "baseline"
     enabled_for_field: bool
     disabled_reason: str = ""
-    required_live_topics: tuple[str, ...] = ()
+    # (topic, max_fresh_age_s) aligned with actual runtime timeouts (e.g. map_timeout=1.0s)
+    required_live_topic_limits: tuple[tuple[str, float], ...] = ()
+
+    @property
+    def required_live_topics(self) -> tuple[str, ...]:
+        return tuple(t for t, _ in self.required_live_topic_limits)
 
 
 PROFILES: Dict[str, ProfileSpec] = {
@@ -30,10 +35,10 @@ PROFILES: Dict[str, ProfileSpec] = {
         requires_elevation_container=True,
         recording_profile="elevation",
         enabled_for_field=True,
-        required_live_topics=(
-            "/aft_mapped_to_init",
-            "/elevation_mapping_node/elevation_map",
-            "/local_costmap/costmap",
+        required_live_topic_limits=(
+            ("/aft_mapped_to_init", 0.8),
+            ("/elevation_mapping_node/elevation_map", 1.0),
+            ("/local_costmap/costmap", 1.5),
         ),
     ),
     "height_jump": ProfileSpec(
@@ -45,10 +50,10 @@ PROFILES: Dict[str, ProfileSpec] = {
         requires_elevation_container=True,
         recording_profile="elevation",
         enabled_for_field=True,
-        required_live_topics=(
-            "/aft_mapped_to_init",
-            "/elevation_mapping_node/elevation_map",
-            "/local_costmap/costmap",
+        required_live_topic_limits=(
+            ("/aft_mapped_to_init", 0.8),
+            ("/elevation_mapping_node/elevation_map", 1.0),
+            ("/local_costmap/costmap", 1.5),
         ),
     ),
     "2d": ProfileSpec(
@@ -61,10 +66,10 @@ PROFILES: Dict[str, ProfileSpec] = {
         recording_profile="baseline",
         enabled_for_field=False,
         disabled_reason="2D 模式尚未完成从冷启动到可导航的真机全栈验收，默认禁用桌面与常规启动。",
-        required_live_topics=(
-            "/aft_mapped_to_init",
-            "/scan",
-            "/local_costmap/costmap",
+        required_live_topic_limits=(
+            ("/aft_mapped_to_init", 0.8),
+            ("/scan", 1.0),
+            ("/local_costmap/costmap", 1.5),
         ),
     ),
 }
@@ -91,21 +96,32 @@ EXPECTED_CMD_VEL_PUBLISHER = "/keep_alive_zero"
 
 @dataclass
 class OwnedResources:
-    """Tracks only resources explicitly started/claimed by nav_ctl."""
+    """Tracks only resources explicitly started/claimed by nav_ctl with concrete instance identities."""
 
     livo_tmux_session: Optional[str] = None
+    livo_session_token: Optional[str] = None  # e.g. "$1:1700000000"
     nav_tmux_session: Optional[str] = None
+    nav_session_token: Optional[str] = None
     started_elevation_container: bool = False
-    recorder_tmux_session: Optional[str] = None
-    active_bag_dir: Optional[str] = None
+    elevation_container_token: Optional[str] = None  # "<id>:<StartedAt>"
+
+    def any_claimed(self) -> bool:
+        return bool(
+            self.livo_tmux_session
+            or self.nav_tmux_session
+            or self.started_elevation_container
+        )
 
 
 @dataclass
 class RuntimeState:
-    """Persisted ownership and lifecycle state (never trusted blindly over live probes)."""
+    """Persisted navigation stack ownership and generation state."""
 
     phase: str = "IDLE"  # IDLE | STARTING | READY | STOPPING | FAULT
+    generation: int = 0
     run_id: Optional[str] = None
+    in_flight_stage: Optional[str] = None  # e.g. "livo" | "elevation" | "nav"
+    in_flight_run_id: Optional[str] = None
     profile: Optional[str] = None
     livo_mode: str = "standard"  # standard | timing
     livo_build_id: Optional[str] = None
@@ -136,10 +152,37 @@ class RuntimeState:
 
 
 @dataclass
+class RecorderLease:
+    """Independent persisted ownership for managed rosbag recording (decoupled from stack state)."""
+
+    active: bool = False
+    generation: int = 0
+    recorder_id: Optional[str] = None
+    tmux_session: Optional[str] = None
+    session_token: Optional[str] = None
+    bag_dir: Optional[str] = None
+    profile: Optional[str] = None
+    started_at: Optional[str] = None
+    stopping: bool = False
+    updated_at: Optional[str] = None
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, raw: Dict[str, Any]) -> "RecorderLease":
+        data = dict(raw or {})
+        valid = {k: v for k, v in data.items() if k in cls.__dataclass_fields__}
+        return cls(**valid)
+
+
+@dataclass
 class StopSafetyOutcome:
-    cancel_status: str  # "accepted" | "no_active_goal" | "timeout" | "skipped" | "error"
+    deactivate_status: str  # "deactivated" | "partial" | "skipped" | "error"
+    cancel_status: str  # "accepted" | "no_active_goal" | "rejected" | "service_missing" | "timeout" | "skipped" | "error"
     zero_cmd_observed: bool
     zero_cmd_duration_s: float
+    sole_publisher_verified: bool = False
     chassis_stop_status: str = "unconfirmed_no_wheel_feedback"
     notes: List[str] = field(default_factory=list)
 
@@ -157,10 +200,18 @@ class BagVerificationReport:
     bag_dir: str
     checked_at: str
     profile: str
-    activity_mode: str  # "active_navigation" | "static_idle"
+    activity_mode: str  # "active_navigation" | "static_idle" | "unknown"
+    manifest_summary: Dict[str, Any]
     file_integrity: ColumnReport
     data_analyzability: ColumnReport
     anomaly_scan: ColumnReport
+
+    def has_failure(self) -> bool:
+        return (
+            self.file_integrity.verdict == "FAIL"
+            or self.data_analyzability.verdict == "FAIL"
+            or self.anomaly_scan.verdict == "FAIL"
+        )
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
