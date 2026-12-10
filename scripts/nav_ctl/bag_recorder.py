@@ -357,9 +357,13 @@ class BagRecorderManager:
                 self.store.save_recorder(cur_lease)
 
         if abort_now:
-            self.tmux.stop_session(
-                RECORDER_TMUX_SESSION, expected_token=sess_tok, grace_seconds=2.0
-            )
+            if sess_tok:
+                self.tmux.stop_session(
+                    RECORDER_TMUX_SESSION,
+                    expected_token=sess_tok,
+                    require_token=True,
+                    grace_seconds=2.0,
+                )
             self._clear_lease_if_matches(my_rec_id)
             return RecordActionResult(
                 False,
@@ -400,37 +404,21 @@ class BagRecorderManager:
             details=details,
         )
 
-    def notify_stack_stopping_best_effort(self, tail_delay_s: float = 0.35) -> Optional[str]:
-        """Idempotent, exception-proof async stop & verify notification invoked by StackManager.stop().
+    def notify_stack_stopping_best_effort(self) -> Optional[str]:
+        """100% non-blocking, exception-proof recorder handoff invoked AFTER stack teardown.
 
-        NEVER raises an exception (even under ENOSPC or tmux failure) and NEVER blocks stack teardown.
+        Does ZERO synchronous tmux commands, ZERO recorder locks, and ZERO sleeps so slow tmux
+        or ENOSPC on the recording disk can NEVER delay or abort stack shutdown.
         """
         try:
             lease = self.store.load_recorder()
             if not lease.active or not lease.recorder_id or not lease.tmux_session:
                 return None
-
-            st, cur_tok, _ = self.tmux.probe_session(lease.tmux_session)
-            if st != TriState.PRESENT:
-                if st == TriState.ABSENT:
-                    self._clear_lease_if_matches(lease.recorder_id)
-                return None
-            if lease.session_token and cur_tok and cur_tok != lease.session_token:
-                return f"检测到同名录包会话 {lease.tmux_session} 身份不匹配，跳过自动停录"
-
-            try:
-                with self.store.recorder_short_lock():
-                    cur = self.store.load_recorder()
-                    if cur.recorder_id == lease.recorder_id:
-                        cur.stopping = True
-                        self.store.save_recorder(cur)
-            except Exception:
-                pass
-
-            if tail_delay_s > 0:
-                time.sleep(min(tail_delay_s, 0.5))
-
-            self.tmux.send_sigint(lease.tmux_session)
+            if not lease.session_token:
+                return (
+                    f"录包租约 (id={lease.recorder_id[:8]}) 缺少实例 token，"
+                    "跳过自动发信号（请手动核查后执行 record stop）"
+                )
 
             bg_log = self.store.logs_dir / f"bag_finalize_{lease.recorder_id[:8]}.log"
             scripts_dir = str(self.project_root / "scripts")
@@ -443,24 +431,94 @@ class BagRecorderManager:
                     sys.executable,
                     "-m",
                     "nav_ctl.cli",
+                    "--project-root",
+                    str(self.project_root),
+                    "--state-dir",
+                    str(self.store.runtime_dir),
                     "_finalize-bag-bg",
                     "--recorder-id",
                     lease.recorder_id,
                     "--session",
                     lease.tmux_session,
+                    "--session-token",
+                    lease.session_token,
                     "--bag-dir",
                     lease.bag_dir or "",
+                    "--send-sigint",
                 ],
                 env=env,
                 cwd=self.project_root,
                 log_file=bg_log,
             )
             return (
-                f"已向受管录包 (id={lease.recorder_id[:8]}) 发送 SIGINT 并在后台独立落盘+三栏验包"
+                f"已派发后台独立录包收尾与三栏验包任务 (id={lease.recorder_id[:8]}, token={lease.session_token})"
                 + (f"（目录：{lease.bag_dir}）" if lease.bag_dir else "")
             )
         except Exception as exc:
             return f"录包后台收尾触发异常（未影响导航停栈，请手动执行 record stop）：{exc}"
+
+    def run_detached_finalize(
+        self,
+        *,
+        expected_recorder_id: str,
+        session: str,
+        session_token: str,
+        bag_dir: Optional[Path],
+        send_sigint: bool = True,
+        flush_timeout_s: float = 15.0,
+    ) -> RecordActionResult:
+        """Background worker entrypoint: verifies instance token, sends SIGINT, waits exit, verifies bag."""
+        if not session_token:
+            return RecordActionResult(
+                False,
+                "MISSING_SESSION_TOKEN",
+                f"后台收尾拒绝按名称操作 {session}（缺少实例 token）。",
+                bag_dir=str(bag_dir) if bag_dir else None,
+                recorder_id=expected_recorder_id,
+            )
+
+        try:
+            with self.store.recorder_short_lock():
+                cur = self.store.load_recorder()
+                if cur.recorder_id == expected_recorder_id:
+                    cur.stopping = True
+                    self.store.save_recorder(cur)
+        except Exception:
+            pass
+
+        st_inst, err_inst = self.tmux.probe_token_alive(session_token)
+        if st_inst == TriState.ERROR:
+            return RecordActionResult(
+                False,
+                "TMUX_PROBE_ERROR",
+                f"后台收尾检查录包实例 {session_token} 失败：{err_inst}",
+                bag_dir=str(bag_dir) if bag_dir else None,
+                recorder_id=expected_recorder_id,
+            )
+
+        if st_inst == TriState.PRESENT and send_sigint:
+            ok_sig, msg_sig = self.tmux.send_sigint(
+                session, expected_token=session_token, require_token=True
+            )
+            if not ok_sig:
+                return RecordActionResult(
+                    False,
+                    "RECORDER_IDENTITY_MISMATCH",
+                    f"后台收尾拒绝向外部同名会话发信号：{msg_sig}",
+                    bag_dir=str(bag_dir) if bag_dir else None,
+                    recorder_id=expected_recorder_id,
+                )
+
+        clean = (
+            True
+            if st_inst == TriState.ABSENT
+            else self._wait_for_recorder_token_exit(session_token, timeout_s=flush_timeout_s)
+        )
+        return self.finalize_by_recorder_id(
+            expected_recorder_id=expected_recorder_id,
+            bag_dir=bag_dir,
+            clean_stop=clean,
+        )
 
     def stop_recording(
         self, *, adopt_legacy: bool = False, flush_timeout_s: float = 15.0
@@ -475,24 +533,45 @@ class BagRecorderManager:
         if not lease.active and st == TriState.ABSENT:
             return RecordActionResult(False, "NOT_RECORDING", "当前没有正在运行的受管录包。")
 
+        target_token: Optional[str] = lease.session_token
         if st == TriState.PRESENT:
-            token_mismatch = bool(
-                lease.session_token and cur_tok and cur_tok != lease.session_token
+            missing_or_mismatch = (
+                not lease.active
+                or not lease.session_token
+                or not cur_tok
+                or cur_tok != lease.session_token
             )
-            if (not lease.active or token_mismatch) and not adopt_legacy:
-                return RecordActionResult(
-                    False,
-                    "UNCLAIMED_RECORDER",
-                    f"检测到外部启动的同名会话 {RECORDER_TMUX_SESSION}（非本次租约认领），拒绝盲目终止；"
-                    "如需显式接管，请加 --adopt-legacy。",
-                )
-            self.tmux.send_sigint(RECORDER_TMUX_SESSION)
+            if missing_or_mismatch:
+                if not adopt_legacy:
+                    return RecordActionResult(
+                        False,
+                        "UNCLAIMED_RECORDER",
+                        f"检测到外部或实例身份不匹配的会话 {RECORDER_TMUX_SESSION}"
+                        f"（认领={lease.session_token or '无'}，当前={cur_tok or '无'}），拒绝盲目终止；"
+                        "如需显式接管，请加 --adopt-legacy。",
+                    )
+                if not cur_tok:
+                    return RecordActionResult(
+                        False,
+                        "TMUX_TOKEN_MISSING",
+                        f"无法获取 {RECORDER_TMUX_SESSION} 的实例 token，拒绝按名称发信号。",
+                    )
+                target_token = cur_tok
+
+            ok_sig, msg_sig = self.tmux.send_sigint(
+                RECORDER_TMUX_SESSION, expected_token=target_token, require_token=True
+            )
+            if not ok_sig:
+                return RecordActionResult(False, "RECORDER_SIGINT_FAILED", msg_sig)
 
         rec_id = lease.recorder_id or "adopted_legacy"
         bag_dir_str = lease.bag_dir
-        clean_exit = self._wait_for_recorder_exit(
-            RECORDER_TMUX_SESSION, timeout_s=flush_timeout_s
-        )
+        if target_token:
+            clean_exit = self._wait_for_recorder_token_exit(
+                target_token, timeout_s=flush_timeout_s
+            )
+        else:
+            clean_exit = st == TriState.ABSENT
         return self.finalize_by_recorder_id(
             expected_recorder_id=rec_id,
             bag_dir=Path(bag_dir_str) if bag_dir_str else None,
@@ -608,12 +687,12 @@ class BagRecorderManager:
         except OSError:
             pass
 
-    def _wait_for_recorder_exit(self, session: str, timeout_s: float) -> bool:
+    def _wait_for_recorder_token_exit(self, session_token: str, timeout_s: float) -> bool:
         deadline = time.monotonic() + max(0.5, timeout_s)
         while time.monotonic() < deadline:
-            st, _, _ = self.tmux.probe_session(session)
+            st, _ = self.tmux.probe_token_alive(session_token)
             if st == TriState.ABSENT:
                 return True
             time.sleep(0.2)
-        st_final, _, _ = self.tmux.probe_session(session)
+        st_final, _ = self.tmux.probe_token_alive(session_token)
         return st_final == TriState.ABSENT

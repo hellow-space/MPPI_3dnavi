@@ -122,6 +122,7 @@ class RuntimeState:
     run_id: Optional[str] = None
     in_flight_stage: Optional[str] = None  # e.g. "livo" | "elevation" | "nav"
     in_flight_run_id: Optional[str] = None
+    in_flight_owner_pid: Optional[int] = None
     profile: Optional[str] = None
     livo_mode: str = "standard"  # standard | timing
     livo_build_id: Optional[str] = None

@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import errno
 import os
 from pathlib import Path
 import shlex
+import threading
 import time
 from typing import Callable, Dict, List, Optional
 import uuid
@@ -38,6 +40,44 @@ from .system_adapters import (
 DEFAULT_LIVO_DIR = Path("/home/nvidia/wsnew/start&close_script")
 DEFAULT_TIMING_PREFIX = Path("/home/nvidia/.cache/fastlivo_timing_install/on_optimized_0b4da33")
 
+# In-process registry of currently executing external spawn stages (handles same-process multi-threaded races)
+_ACTIVE_INFLIGHT_LOCK = threading.Lock()
+_ACTIVE_INFLIGHT_RUN_IDS: set[str] = set()
+
+
+def _mark_inflight_active(run_id: str) -> None:
+    with _ACTIVE_INFLIGHT_LOCK:
+        _ACTIVE_INFLIGHT_RUN_IDS.add(run_id)
+
+
+def _mark_inflight_inactive(run_id: Optional[str]) -> None:
+    if not run_id:
+        return
+    with _ACTIVE_INFLIGHT_LOCK:
+        _ACTIVE_INFLIGHT_RUN_IDS.discard(run_id)
+
+
+def _is_inflight_owner_alive(
+    in_flight_run_id: Optional[str], owner_pid: Optional[int]
+) -> bool:
+    """Return True if the launcher owning `in_flight_run_id` is still running (or cannot be proved dead)."""
+    if in_flight_run_id:
+        with _ACTIVE_INFLIGHT_LOCK:
+            if in_flight_run_id in _ACTIVE_INFLIGHT_RUN_IDS:
+                return True
+    if owner_pid is None:
+        return True
+    if owner_pid == os.getpid():
+        # Same process, not in _ACTIVE_INFLIGHT_RUN_IDS -> thread already exited or finished stage
+        return False
+    try:
+        os.kill(owner_pid, 0)
+        return True
+    except OSError as exc:
+        if exc.errno == errno.ESRCH:
+            return False
+        return True
+
 
 @dataclass
 class StackActionResult:
@@ -60,6 +100,8 @@ class StackManager:
         livo_dir: Optional[Path] = None,
         timing_prefix: Optional[Path] = None,
         in_flight_join_timeout_s: float = 6.0,
+        nav_stop_grace_s: float = 2.0,
+        livo_stop_grace_s: float = 3.0,
     ) -> None:
         self.project_root = project_root.resolve()
         self.store = store
@@ -83,6 +125,8 @@ class StackManager:
             os.environ.get("MPPI_FASTLIVO_TIMING_PREFIX", str(DEFAULT_TIMING_PREFIX))
         )
         self.in_flight_join_timeout_s = in_flight_join_timeout_s
+        self.nav_stop_grace_s = nav_stop_grace_s
+        self.livo_stop_grace_s = livo_stop_grace_s
 
     # ------------------------------------------------------------------
     # START
@@ -151,6 +195,14 @@ class StackManager:
 
         with self.store.short_lock():
             cur = self.store.load()
+            if cur.in_flight_stage and _is_inflight_owner_alive(
+                cur.in_flight_run_id, cur.in_flight_owner_pid
+            ):
+                return StackActionResult(
+                    False,
+                    "IN_FLIGHT_START_UNCONVERGED",
+                    f"上一次启动阶段 ({cur.in_flight_stage}) 尚未收敛退出，禁止新建启动（请等待其退出后再次执行一键停止）。",
+                )
             if cur.phase in ("STARTING", "STOPPING"):
                 return StackActionResult(
                     False,
@@ -163,14 +215,15 @@ class StackManager:
                     "RESIDUAL_OWNED_RESOURCES",
                     "存在上次未完成清理的已认领资源，请先运行「一键停止」重试清理。",
                 )
-            if cur.phase == "FAULT" and not clear_fault:
+            if (cur.phase == "FAULT" or self.store.has_fault_latch()) and not clear_fault:
                 return StackActionResult(
                     False,
                     "FAULT_LATCHED",
-                    f"上一次运行存在未清除故障（{cur.fault_reason}）。"
+                    f"上一次运行存在未清除故障（{cur.fault_reason or '状态写盘或停控故障标记'}）。"
                     "请先运行一次「一键停止」确认环境干净（或传 --clear-fault）后再启动。",
                 )
             self.store.clear_stop_request()
+            self.store.clear_fault_latch()
             my_run_id = uuid.uuid4().hex
             my_gen = cur.generation + 1
             state = RuntimeState(
@@ -178,6 +231,8 @@ class StackManager:
                 generation=my_gen,
                 run_id=my_run_id,
                 in_flight_stage=None,
+                in_flight_run_id=None,
+                in_flight_owner_pid=None,
                 profile=spec.name,
                 livo_mode=livo_mode,
                 livo_build_id=livo_build_id,
@@ -203,6 +258,7 @@ class StackManager:
         if should_abort():
             return self._abort_interrupted_start("启动前收到停止请求", my_run_id)
 
+        nav_tok_for_ready: Optional[str] = None
         if livo_mode == "timing":
             if not self._begin_stage(
                 my_run_id,
@@ -217,29 +273,34 @@ class StackManager:
             timing_env["MPPI_NAV_CTL_INTERNAL_BACKEND"] = "1"
             timing_env["LIVO_WAIT_SECONDS"] = str(int(max(0, round(livo_wait_s))))
             timing_env["ELEVATION_WAIT_SECONDS"] = str(int(max(0, round(elevation_wait_s))))
-            res = self.runner.run(
-                ["/bin/bash", str(self.project_root / "scripts/start_all_height_jump_timing.sh")],
-                timeout=60.0,
-                env=timing_env,
-                cwd=self.project_root,
-            )
-            livo_tok = self.tmux.get_session_token("livo_system_timing")
-            nav_tok = self.tmux.get_session_token("mppi_nav_height_jump")
-            _, elev_tok, _ = self.docker.probe_container(ELEVATION_CONTAINER_NAME)
-            still_mine, handed_off = self._finish_stage(
-                my_run_id,
-                livo_session_token=livo_tok,
-                nav_session_token=nav_tok,
-                elevation_container_token=elev_tok,
-            )
-            if not still_mine or should_abort():
-                if not handed_off:
-                    self._self_clean_late_spawn(
-                        nav_session=("mppi_nav_height_jump", nav_tok),
-                        stop_elev=(True, elev_tok),
-                        livo_session=("livo_system_timing", livo_tok),
-                    )
-                return self._abort_interrupted_start("timing 启动命令执行期间被停止打断", my_run_id)
+            try:
+                res = self.runner.run(
+                    ["/bin/bash", str(self.project_root / "scripts/start_all_height_jump_timing.sh")],
+                    timeout=60.0,
+                    env=timing_env,
+                    cwd=self.project_root,
+                )
+                livo_tok = self.tmux.get_session_token("livo_system_timing")
+                nav_tok = self.tmux.get_session_token("mppi_nav_height_jump")
+                _, elev_tok, _ = self.docker.probe_container(ELEVATION_CONTAINER_NAME)
+                nav_tok_for_ready = nav_tok
+                still_mine, handed_off, can_self_clean = self._finish_stage(
+                    my_run_id,
+                    livo_session_token=livo_tok,
+                    nav_session_token=nav_tok,
+                    elevation_container_token=elev_tok,
+                )
+                if not still_mine or should_abort():
+                    if can_self_clean:
+                        self._self_clean_late_spawn(
+                            expected_run_id=my_run_id,
+                            nav_session=("mppi_nav_height_jump", nav_tok),
+                            stop_elev=(True, elev_tok),
+                            livo_session=("livo_system_timing", livo_tok),
+                        )
+                    return self._abort_interrupted_start("timing 启动命令执行期间被停止打断", my_run_id)
+            finally:
+                _mark_inflight_inactive(my_run_id)
             if res.returncode != 0:
                 return self._rollback_failed_start(
                     my_run_id,
@@ -253,15 +314,23 @@ class StackManager:
             if not self._begin_stage(my_run_id, stage="livo", livo_tmux_session="livo_system"):
                 return self._abort_interrupted_start("认领 LIVO 前已被停止打断", my_run_id)
 
-            res = self.runner.run(
-                ["/bin/bash", str(start_livo_sh)], timeout=25.0, cwd=self.livo_dir
-            )
-            livo_tok = self.tmux.get_session_token("livo_system")
-            still_mine, handed_off = self._finish_stage(my_run_id, livo_session_token=livo_tok)
-            if not still_mine or should_abort():
-                if not handed_off:
-                    self._self_clean_late_spawn(livo_session=("livo_system", livo_tok))
-                return self._abort_interrupted_start("LIVO 启动命令执行期间收到停止请求", my_run_id)
+            try:
+                res = self.runner.run(
+                    ["/bin/bash", str(start_livo_sh)], timeout=25.0, cwd=self.livo_dir
+                )
+                livo_tok = self.tmux.get_session_token("livo_system")
+                still_mine, handed_off, can_self_clean = self._finish_stage(
+                    my_run_id, livo_session_token=livo_tok
+                )
+                if not still_mine or should_abort():
+                    if can_self_clean:
+                        self._self_clean_late_spawn(
+                            expected_run_id=my_run_id,
+                            livo_session=("livo_system", livo_tok),
+                        )
+                    return self._abort_interrupted_start("LIVO 启动命令执行期间收到停止请求", my_run_id)
+            finally:
+                _mark_inflight_inactive(my_run_id)
             if res.returncode != 0:
                 return self._rollback_failed_start(
                     my_run_id,
@@ -276,15 +345,21 @@ class StackManager:
                     my_run_id, stage="elevation", started_elevation_container=True
                 ):
                     return self._abort_interrupted_start("认领高程图容器前已被停止打断", my_run_id)
-                d_res = self.docker.start_container(ELEVATION_CONTAINER_NAME)
-                _, elev_tok, _ = self.docker.probe_container(ELEVATION_CONTAINER_NAME)
-                still_mine, handed_off = self._finish_stage(
-                    my_run_id, elevation_container_token=elev_tok
-                )
-                if not still_mine or should_abort():
-                    if not handed_off:
-                        self._self_clean_late_spawn(stop_elev=(True, elev_tok))
-                    return self._abort_interrupted_start("高程图容器启动期间收到停止请求", my_run_id)
+                try:
+                    d_res = self.docker.start_container(ELEVATION_CONTAINER_NAME)
+                    _, elev_tok, _ = self.docker.probe_container(ELEVATION_CONTAINER_NAME)
+                    still_mine, handed_off, can_self_clean = self._finish_stage(
+                        my_run_id, elevation_container_token=elev_tok
+                    )
+                    if not still_mine or should_abort():
+                        if can_self_clean:
+                            self._self_clean_late_spawn(
+                                expected_run_id=my_run_id,
+                                stop_elev=(True, elev_tok),
+                            )
+                        return self._abort_interrupted_start("高程图容器启动期间收到停止请求", my_run_id)
+                finally:
+                    _mark_inflight_inactive(my_run_id)
                 if d_res.returncode != 0:
                     return self._rollback_failed_start(
                         my_run_id,
@@ -315,7 +390,6 @@ class StackManager:
                     timeout=10.0,
                 )
                 if should_abort():
-                    self._self_clean_late_spawn(stop_elev=(True, elev_tok))
                     return self._abort_interrupted_start("高程图终端拉起后收到停止请求", my_run_id)
                 if g_res.returncode != 0:
                     return self._rollback_failed_start(
@@ -334,15 +408,24 @@ class StackManager:
                 f"source {shlex.quote(str(self.project_root / 'scripts/lib/navigation_session.bash'))} && "
                 f"start_navigation_session {shlex.quote(spec.nav_session_profile)} {shlex.quote(str(self.project_root))}"
             )
-            n_res = self.runner.run(
-                ["/bin/bash", "-c", nav_cmd], timeout=20.0, cwd=self.project_root
-            )
-            nav_tok = self.tmux.get_session_token(nav_session)
-            still_mine, handed_off = self._finish_stage(my_run_id, nav_session_token=nav_tok)
-            if not still_mine or should_abort():
-                if not handed_off:
-                    self._self_clean_late_spawn(nav_session=(nav_session, nav_tok))
-                return self._abort_interrupted_start("Nav2 启动命令执行期间被停止打断", my_run_id)
+            try:
+                n_res = self.runner.run(
+                    ["/bin/bash", "-c", nav_cmd], timeout=20.0, cwd=self.project_root
+                )
+                nav_tok = self.tmux.get_session_token(nav_session)
+                nav_tok_for_ready = nav_tok
+                still_mine, handed_off, can_self_clean = self._finish_stage(
+                    my_run_id, nav_session_token=nav_tok
+                )
+                if not still_mine or should_abort():
+                    if can_self_clean:
+                        self._self_clean_late_spawn(
+                            expected_run_id=my_run_id,
+                            nav_session=(nav_session, nav_tok),
+                        )
+                    return self._abort_interrupted_start("Nav2 启动命令执行期间被停止打断", my_run_id)
+            finally:
+                _mark_inflight_inactive(my_run_id)
             if n_res.returncode != 0:
                 return self._rollback_failed_start(
                     my_run_id,
@@ -354,6 +437,7 @@ class StackManager:
         ready_ok, ready_details, _ = self._wait_for_readiness(
             spec,
             nav_session=nav_sess_for_pid,
+            nav_token=nav_tok_for_ready,
             timeout_s=readiness_timeout_s,
             should_abort=should_abort,
         )
@@ -392,7 +476,7 @@ class StackManager:
         return self._abort_interrupted_start("就绪切换前收到停止请求", my_run_id)
 
     # ------------------------------------------------------------------
-    # STOP (Serialized teardown, in-flight barrier, ENOSPC-immune)
+    # STOP (Serialized teardown, in-flight barrier, full ENOSPC immunity, instance-bound)
     # ------------------------------------------------------------------
     def stop(
         self,
@@ -405,75 +489,147 @@ class StackManager:
             return StackActionResult(
                 True,
                 "DRY_RUN",
-                "预览模式：将进入 STOPPING → 等待启动阶段边界收敛 → 取消目标并停用生命周期入口 → 验证 /cmd_vel 唯一连续零速 → 拆栈 → 独立旁路通知录包收尾验包。",
+                "预览模式：将进入 STOPPING → 等待启动阶段边界收敛 → 核验实例身份后取消目标并停用生命周期入口 → 验证 /cmd_vel 唯一连续零速 → 按实例 ID 拆栈 → 拆栈后后台独立通知录包收尾验包。",
             )
 
         # Immediately assert stop flag BEFORE waiting on teardown_lock so any running start aborts!
         self.store.request_stop("user_stop")
 
-        with self.store.teardown_lock():
+        try:
+            with self.store.teardown_lock():
+                return self._execute_serialized_stop(
+                    adopt_legacy=adopt_legacy,
+                    clear_fault_on_clean=clear_fault_on_clean,
+                )
+        except OSError as exc:
+            # Even if teardown_lock file cannot be opened/locked (e.g. ENOSPC), NEVER abort stop!
+            self.store.mark_fault_latch(f"teardown_lock_oserror:{exc}")
             return self._execute_serialized_stop(
                 adopt_legacy=adopt_legacy,
                 clear_fault_on_clean=clear_fault_on_clean,
+                pre_fault=f"获取停栈锁失败（可能状态盘异常，仍继续执行有界停控拆栈）：{exc}",
             )
 
     def _execute_serialized_stop(
-        self, *, adopt_legacy: bool, clear_fault_on_clean: bool
+        self,
+        *,
+        adopt_legacy: bool,
+        clear_fault_on_clean: bool,
+        pre_fault: Optional[str] = None,
     ) -> StackActionResult:
         self.store.request_stop("user_stop")
-
-        with self.store.short_lock():
-            state = self.store.load()
-            prev_fault = state.fault_reason
-            state.phase = "STOPPING"
-            state.run_id = None
-            if adopt_legacy:
-                for s in MANAGED_NAV_SESSIONS:
-                    st, tok, _ = self.tmux.probe_session(s)
-                    if st == TriState.PRESENT:
-                        state.owned.nav_tmux_session = s
-                        state.owned.nav_session_token = tok
-                        break
-                for s in MANAGED_LIVO_SESSIONS:
-                    st, tok, _ = self.tmux.probe_session(s)
-                    if st == TriState.PRESENT:
-                        state.owned.livo_tmux_session = s
-                        state.owned.livo_session_token = tok
-                        break
-                d_st, d_tok, _ = self.docker.probe_container(ELEVATION_CONTAINER_NAME)
-                if d_st == TriState.PRESENT:
-                    state.owned.started_elevation_container = True
-                    state.owned.elevation_container_token = d_tok
-            self.store.save(state)
-
         details: List[str] = []
         fault_reasons: List[str] = []
+        if pre_fault:
+            fault_reasons.append(pre_fault)
+
+        state = self.store.load()
+        prev_fault = state.fault_reason
+        state.phase = "STOPPING"
+        state.run_id = None
+        if adopt_legacy:
+            for s in MANAGED_NAV_SESSIONS:
+                st, tok, _ = self.tmux.probe_session(s)
+                if st == TriState.PRESENT and tok:
+                    state.owned.nav_tmux_session = s
+                    state.owned.nav_session_token = tok
+                    break
+            for s in MANAGED_LIVO_SESSIONS:
+                st, tok, _ = self.tmux.probe_session(s)
+                if st == TriState.PRESENT and tok:
+                    state.owned.livo_tmux_session = s
+                    state.owned.livo_session_token = tok
+                    break
+            d_st, d_tok, _ = self.docker.probe_container(ELEVATION_CONTAINER_NAME)
+            if d_st == TriState.PRESENT and d_tok:
+                state.owned.started_elevation_container = True
+                state.owned.elevation_container_token = d_tok
+
+        # Write STOPPING best-effort: ENOSPC or read-only FS MUST NOT abort safety stop or teardown!
+        try:
+            with self.store.short_lock():
+                live_st = self.store.load()
+                prev_fault = live_st.fault_reason
+                live_st.phase = "STOPPING"
+                live_st.run_id = None
+                if adopt_legacy:
+                    if state.owned.nav_tmux_session:
+                        live_st.owned.nav_tmux_session = state.owned.nav_tmux_session
+                        live_st.owned.nav_session_token = state.owned.nav_session_token
+                    if state.owned.livo_tmux_session:
+                        live_st.owned.livo_tmux_session = state.owned.livo_tmux_session
+                        live_st.owned.livo_session_token = state.owned.livo_session_token
+                    if state.owned.started_elevation_container:
+                        live_st.owned.started_elevation_container = True
+                        live_st.owned.elevation_container_token = state.owned.elevation_container_token
+                state = live_st
+                self.store.save(state)
+        except OSError as exc:
+            self.store.mark_fault_latch(f"enospc_stopping_write:{exc}")
+            fault_reasons.append(f"写入 STOPPING 状态失败（仍继续执行有界停控与拆栈）：{exc}")
 
         # Wait boundedly for any in-flight external start command to finish spawning before teardown!
+        unresolved_inflight_stage: Optional[str] = None
+        unresolved_inflight_run_id: Optional[str] = None
+        unresolved_inflight_pid: Optional[int] = None
+
         join_deadline = time.monotonic() + max(0.5, self.in_flight_join_timeout_s)
         while time.monotonic() < join_deadline:
             cur_st = self.store.load()
             if not cur_st.in_flight_stage:
                 break
+            if not _is_inflight_owner_alive(cur_st.in_flight_run_id, cur_st.in_flight_owner_pid):
+                break
             time.sleep(0.1)
+
         cur_after_join = self.store.load()
         if cur_after_join.in_flight_stage:
-            fault_reasons.append(
-                f"启动命令阶段 ({cur_after_join.in_flight_stage}) 在 {self.in_flight_join_timeout_s:.1f}s 内未退出，进入有界强制停栈"
-            )
-        owned = cur_after_join.owned
+            if _is_inflight_owner_alive(
+                cur_after_join.in_flight_run_id, cur_after_join.in_flight_owner_pid
+            ):
+                unresolved_inflight_stage = cur_after_join.in_flight_stage
+                unresolved_inflight_run_id = cur_after_join.in_flight_run_id
+                unresolved_inflight_pid = cur_after_join.in_flight_owner_pid
+                fault_reasons.append(
+                    f"启动命令阶段 ({unresolved_inflight_stage}, run={str(unresolved_inflight_run_id or '')[:8]}) "
+                    f"在 {self.in_flight_join_timeout_s:.1f}s 内未退出，保留未收敛证据并阻断新启动"
+                )
+            else:
+                details.append(
+                    f"检测到残留启动阶段 ({cur_after_join.in_flight_stage}) 对应进程已退出，允许收敛清理。"
+                )
+
+        # Merge owned from persisted state (or in-memory adopted state if save failed due to ENOSPC)
+        owned = (
+            cur_after_join.owned
+            if cur_after_join.owned.any_claimed()
+            else state.owned
+        )
 
         unclaimed = self._find_unclaimed_live_resources(owned)
 
-        # Step 1: Cancel goals + deactivate lifecycle + observe continuous zero /cmd_vel
+        # Step 1: Verify Nav2 instance token FIRST, then cancel goals + deactivate lifecycle + observe zero /cmd_vel!
         nav_probe_state = TriState.ABSENT
+        nav_cur_tok: Optional[str] = None
+        nav_identity_verified = False
         if owned.nav_tmux_session:
-            nav_probe_state, _, nav_err = self.tmux.probe_session(owned.nav_tmux_session)
+            nav_probe_state, nav_cur_tok, nav_err = self.tmux.probe_session(owned.nav_tmux_session)
             if nav_probe_state == TriState.ERROR:
                 fault_reasons.append(f"导航会话状态不可确认：{nav_err}")
+            elif nav_probe_state == TriState.PRESENT:
+                if not owned.nav_session_token or not nav_cur_tok:
+                    fault_reasons.append(
+                        f"导航会话 {owned.nav_tmux_session} 缺少实例 token（认领={owned.nav_session_token}，当前={nav_cur_tok}），拒绝越权操作"
+                    )
+                elif nav_cur_tok != owned.nav_session_token:
+                    fault_reasons.append(
+                        f"导航会话 {owned.nav_tmux_session} 实例身份不匹配（期望 {owned.nav_session_token}，当前 {nav_cur_tok}），拒绝越权停控外部会话"
+                    )
+                else:
+                    nav_identity_verified = True
 
         stop_safety: Optional[StopSafetyOutcome] = None
-        if owned.nav_tmux_session and nav_probe_state == TriState.PRESENT:
+        if owned.nav_tmux_session and nav_identity_verified:
             stop_safety = self.ros_probe.cancel_deactivate_and_observe_zero_cmd_vel(
                 expect_nav_services=True,
                 deactivate_lifecycle=True,
@@ -492,12 +648,14 @@ class StackManager:
             )
             details.extend(stop_safety.notes)
             if (
-                stop_safety.cancel_status in ("timeout", "error", "rejected", "service_missing")
+                stop_safety.deactivate_status != "deactivated"
+                or stop_safety.cancel_status in ("timeout", "error", "rejected", "service_missing")
                 or not stop_safety.zero_cmd_observed
                 or not stop_safety.sole_publisher_verified
             ):
                 fault_reasons.append(
-                    f"停机前安全停控未完全确认(cancel={stop_safety.cancel_status}, "
+                    f"停机前安全停控未完全确认(deactivate={stop_safety.deactivate_status}, "
+                    f"cancel={stop_safety.cancel_status}, "
                     f"zero={stop_safety.zero_cmd_observed}, sole_pub={stop_safety.sole_publisher_verified})"
                 )
         else:
@@ -506,25 +664,20 @@ class StackManager:
                 cancel_status="skipped",
                 zero_cmd_observed=False,
                 zero_cmd_duration_s=0.0,
-                notes=["无已认领的运行中 Nav2 会话，跳过 Action 取消与零速观测。"],
+                notes=["无已核验实例身份的运行中 Nav2 会话，跳过全局 Action 取消与零速观测。"],
             )
-            details.append("当前无本工具认领的运行中 Nav2 会话。")
+            if not owned.nav_tmux_session or nav_probe_state == TriState.ABSENT:
+                details.append("当前无本工具认领的运行中 Nav2 会话。")
 
-        # Step 2: Best-effort recorder notification (100% isolated; NEVER aborts stack teardown!)
-        recorder_note = self.recorder_mgr.notify_stack_stopping_best_effort(
-            tail_delay_s=0.3 if (owned.nav_tmux_session and nav_probe_state == TriState.PRESENT) else 0.0
-        )
-        if recorder_note:
-            details.append(f"[录包独立收尾] {recorder_note}")
-
-        # Step 3: Ordered teardown of claimed stack resources, retaining any resource that fails!
+        # Step 2: Ordered instance-bound teardown of claimed stack resources (BEFORE any recorder interaction!)
         remaining_owned = OwnedResources()
 
         if owned.nav_tmux_session:
             ok_nav, msg_nav = self.tmux.stop_session(
                 owned.nav_tmux_session,
                 expected_token=owned.nav_session_token,
-                grace_seconds=2.0,
+                require_token=True,
+                grace_seconds=self.nav_stop_grace_s,
             )
             if ok_nav:
                 details.append(f"已关闭导航会话：{owned.nav_tmux_session} ({msg_nav})")
@@ -537,6 +690,7 @@ class StackManager:
             ok_doc, msg_doc = self.docker.stop_container(
                 ELEVATION_CONTAINER_NAME,
                 expected_token=owned.elevation_container_token,
+                require_token=True,
                 timeout_s=10,
             )
             if ok_doc:
@@ -547,23 +701,14 @@ class StackManager:
                 remaining_owned.elevation_container_token = owned.elevation_container_token
 
         if owned.livo_tmux_session:
-            # Verify token before calling external stop_livo.sh so we don't kill a newer foreign session
-            st_livo, cur_livo_tok, _ = self.tmux.probe_session(owned.livo_tmux_session)
-            token_ok = not (
-                owned.livo_session_token
-                and cur_livo_tok
-                and cur_livo_tok != owned.livo_session_token
-            )
+            # Target immutable tmux session_id directly (NEVER call external stop_livo.sh which kills by name!)
             is_timing_livo = owned.livo_tmux_session == "livo_system_timing"
-            if st_livo == TriState.PRESENT and token_ok and owned.livo_tmux_session == "livo_system":
-                stop_livo_sh = self.livo_dir / "stop_livo.sh"
-                if stop_livo_sh.is_file():
-                    self.runner.run(["/bin/bash", str(stop_livo_sh)], timeout=10.0)
             timing_grace = float(os.environ.get("TIMING_STOP_TIMEOUT_SECONDS", "15"))
             ok_livo, msg_livo = self.tmux.stop_session(
                 owned.livo_tmux_session,
                 expected_token=owned.livo_session_token,
-                grace_seconds=timing_grace if is_timing_livo else 2.5,
+                require_token=True,
+                grace_seconds=timing_grace if is_timing_livo else self.livo_stop_grace_s,
                 wait_panes_dead=is_timing_livo,
                 preserve_on_timeout=is_timing_livo,
             )
@@ -574,7 +719,7 @@ class StackManager:
                 remaining_owned.livo_tmux_session = owned.livo_tmux_session
                 remaining_owned.livo_session_token = owned.livo_session_token
 
-        # Step 4: Tri-state post-stop verification (probe failure is NEVER treated as clean!)
+        # Step 3: Tri-state post-stop verification (probe failure is NEVER treated as clean!)
         snap = self.ros_probe.snapshot(sample_topics=(), check_lifecycle=False)
         if not snap.probe_ok:
             fault_reasons.append(f"停机后 ROS 图核验失败（无法确认 /cmd_vel 已清空）：{snap.error}")
@@ -592,26 +737,46 @@ class StackManager:
                 + "（如需显式接管关闭，请执行 `nav_ctl.sh stop --adopt-legacy`）。"
             )
 
-        with self.store.short_lock():
-            final_state = self.store.load()
-            final_state.run_id = None
-            final_state.in_flight_stage = None
-            final_state.in_flight_run_id = None
-            final_state.owned = remaining_owned
-            if fault_reasons or remaining_owned.any_claimed():
-                final_state.phase = "FAULT"
-                final_state.fault_reason = " | ".join(fault_reasons) or "存在未完成清理的认领资源"
-            else:
-                final_state.phase = "IDLE"
-                final_state.profile = None
-                final_state.fault_reason = None if clear_fault_on_clean else prev_fault
-            try:
-                self.store.save(final_state)
-            except OSError as exc:
-                fault_reasons.append(f"保存最终状态文件失败：{exc}")
-            self.store.clear_stop_request()
+        # Step 4: Non-blocking detached recorder handoff AFTER stack teardown is completely finished!
+        recorder_note = self.recorder_mgr.notify_stack_stopping_best_effort()
+        if recorder_note:
+            details.append(f"[录包独立后台收尾] {recorder_note}")
 
-        if fault_reasons:
+        # Step 5: Persist final state (preserving unresolved in-flight evidence & ENOSPC fault latch!)
+        has_faults = bool(
+            fault_reasons or remaining_owned.any_claimed() or unresolved_inflight_stage
+        )
+        try:
+            with self.store.short_lock():
+                final_state = self.store.load()
+                final_state.run_id = None
+                # NEVER clear in_flight_* if the previous launcher is still alive & unconverged!
+                if unresolved_inflight_stage:
+                    final_state.in_flight_stage = unresolved_inflight_stage
+                    final_state.in_flight_run_id = unresolved_inflight_run_id
+                    final_state.in_flight_owner_pid = unresolved_inflight_pid
+                else:
+                    final_state.in_flight_stage = None
+                    final_state.in_flight_run_id = None
+                    final_state.in_flight_owner_pid = None
+                final_state.owned = remaining_owned
+                if has_faults:
+                    final_state.phase = "FAULT"
+                    final_state.fault_reason = " | ".join(fault_reasons) or "存在未完成清理或未收敛资源"
+                else:
+                    final_state.phase = "IDLE"
+                    final_state.profile = None
+                    final_state.fault_reason = None if clear_fault_on_clean else prev_fault
+                self.store.save(final_state)
+                if not has_faults:
+                    self.store.clear_fault_latch()
+                self.store.clear_stop_request()
+        except OSError as exc:
+            self.store.mark_fault_latch(f"enospc_final_save:{exc}")
+            fault_reasons.append(f"保存最终状态文件失败（已写入故障锁存阻止盲目重启）：{exc}")
+            has_faults = True
+
+        if has_faults:
             return StackActionResult(
                 False,
                 "STOP_COMPLETED_WITH_FAULT",
@@ -693,27 +858,38 @@ class StackManager:
 
         with self.store.short_lock():
             cur = self.store.load()
+            if cur.in_flight_stage and _is_inflight_owner_alive(
+                cur.in_flight_run_id, cur.in_flight_owner_pid
+            ):
+                return StackActionResult(
+                    False,
+                    "IN_FLIGHT_START_UNCONVERGED",
+                    f"上一次启动阶段 ({cur.in_flight_stage}) 尚未收敛退出，拒绝启动 {nav_session}。",
+                )
             if cur.phase in ("STARTING", "STOPPING", "READY"):
                 return StackActionResult(
                     False,
                     "BUSY_PHASE",
                     f"当前受管状态为 {cur.phase}，拒绝旁路启动 {nav_session}。",
                 )
-            if cur.owned.any_claimed() or cur.phase == "FAULT":
+            if cur.owned.any_claimed() or cur.phase == "FAULT" or self.store.has_fault_latch():
                 return StackActionResult(
                     False,
                     "FAULT_LATCHED",
-                    f"存在未清除故障或残留认领资源（{cur.fault_reason}），请先执行 ./scripts/nav_ctl.sh stop。",
+                    f"存在未清除故障或残留认领资源（{cur.fault_reason or '故障锁存'}），请先执行 ./scripts/nav_ctl.sh stop。",
                 )
             self.store.clear_stop_request()
+            self.store.clear_fault_latch()
             my_run_id = uuid.uuid4().hex
             my_gen = cur.generation + 1
+            _mark_inflight_active(my_run_id)
             state = RuntimeState(
                 phase="STARTING",
                 generation=my_gen,
                 run_id=my_run_id,
                 in_flight_stage="nav",
                 in_flight_run_id=my_run_id,
+                in_flight_owner_pid=os.getpid(),
                 profile="2d" if mode == "2d" else "draw",
                 livo_mode="external",
                 git_sha=git_sha,
@@ -740,13 +916,21 @@ class StackManager:
             f"source {shlex.quote(str(self.project_root / 'scripts/lib/navigation_session.bash'))} && "
             f"start_navigation_session {shlex.quote(nav_profile)} {shlex.quote(str(self.project_root))}{extra_arg}"
         )
-        n_res = self.runner.run(["/bin/bash", "-c", nav_cmd], timeout=20.0, cwd=self.project_root)
-        nav_tok = self.tmux.get_session_token(nav_session)
-        still_mine, handed_off = self._finish_stage(my_run_id, nav_session_token=nav_tok)
-        if not still_mine or should_abort():
-            if not handed_off:
-                self._self_clean_late_spawn(nav_session=(nav_session, nav_tok))
-            return self._abort_interrupted_start("单导航会话启动期间被停止打断", my_run_id)
+        try:
+            n_res = self.runner.run(["/bin/bash", "-c", nav_cmd], timeout=20.0, cwd=self.project_root)
+            nav_tok = self.tmux.get_session_token(nav_session)
+            still_mine, handed_off, can_self_clean = self._finish_stage(
+                my_run_id, nav_session_token=nav_tok
+            )
+            if not still_mine or should_abort():
+                if can_self_clean:
+                    self._self_clean_late_spawn(
+                        expected_run_id=my_run_id,
+                        nav_session=(nav_session, nav_tok),
+                    )
+                return self._abort_interrupted_start("单导航会话启动期间被停止打断", my_run_id)
+        finally:
+            _mark_inflight_inactive(my_run_id)
         if n_res.returncode != 0:
             return self._rollback_failed_start(
                 my_run_id,
@@ -771,6 +955,7 @@ class StackManager:
         ready_ok, ready_details, _ = self._wait_for_readiness(
             spec_for_gate,
             nav_session=nav_session,
+            nav_token=nav_tok,
             timeout_s=readiness_timeout_s,
             should_abort=should_abort,
         )
@@ -998,8 +1183,10 @@ class StackManager:
                 or self.store.is_stop_requested()
             ):
                 return False
+            _mark_inflight_active(expected_run_id)
             cur.in_flight_stage = stage
             cur.in_flight_run_id = expected_run_id
+            cur.in_flight_owner_pid = os.getpid()
             if livo_tmux_session is not None:
                 cur.owned.livo_tmux_session = livo_tmux_session
             if nav_tmux_session is not None:
@@ -1016,62 +1203,106 @@ class StackManager:
         livo_session_token: Optional[str] = None,
         nav_session_token: Optional[str] = None,
         elevation_container_token: Optional[str] = None,
-    ) -> tuple[bool, bool]:
-        """Finish an in-flight spawn stage.
+    ) -> tuple[bool, bool, bool]:
+        """Finish an in-flight spawn stage with strict cross-generation isolation.
 
-        Returns (still_mine, handed_off_to_active_stop).
-        When `stop()` invalidated `run_id` while this stage was in flight, clears `in_flight_stage`
-        and hands the freshly captured instance tokens directly to `stop()` so teardown converges
-        immediately without waiting for `in_flight_join_timeout_s`.
+        Returns (still_mine, handed_off_to_active_stop, can_self_clean).
+        - If `stop()` is actively waiting (`cur.phase == "STOPPING"` and `cur.in_flight_run_id == expected_run_id`),
+          hands captured tokens directly to `stop()` and clears `in_flight_*` so teardown converges immediately.
+        - If `stop()` already timed out and latched `FAULT` while preserving `cur.in_flight_run_id == expected_run_id`
+          and `cur.run_id is None`, returns `can_self_clean=True` so ONLY this exact generation cleans its own
+          late-spawned token and THEN clears `in_flight_*`.
+        - If a different generation somehow owns state (`cur.in_flight_run_id != expected_run_id` and `cur.run_id != expected_run_id`),
+          returns `(False, False, False)` so late cleanup NEVER touches or kills another generation's sessions!
         """
         with self.store.short_lock():
             cur = self.store.load()
             is_active_stage = cur.in_flight_run_id == expected_run_id
             still_owner = cur.run_id == expected_run_id
             handed_off_to_stop = is_active_stage and cur.phase == "STOPPING"
-
-            if not still_owner and not handed_off_to_stop:
-                return False, False
-
-            if is_active_stage:
-                cur.in_flight_stage = None
-                cur.in_flight_run_id = None
-            if livo_session_token is not None:
-                cur.owned.livo_session_token = livo_session_token
-            if nav_session_token is not None:
-                cur.owned.nav_session_token = nav_session_token
-            if elevation_container_token is not None:
-                cur.owned.elevation_container_token = elevation_container_token
-            self.store.save(cur)
-            still_mine = (
-                still_owner
-                and not self.store.is_stop_requested()
-                and cur.phase == "STARTING"
+            timed_out_self_clean = (
+                is_active_stage
+                and cur.run_id is None
+                and cur.phase == "FAULT"
             )
-            return still_mine, handed_off_to_stop
+
+            if not still_owner and not handed_off_to_stop and not timed_out_self_clean:
+                return False, False, False
+
+            if still_owner or handed_off_to_stop:
+                if is_active_stage:
+                    cur.in_flight_stage = None
+                    cur.in_flight_run_id = None
+                    cur.in_flight_owner_pid = None
+                if livo_session_token is not None:
+                    cur.owned.livo_session_token = livo_session_token
+                if nav_session_token is not None:
+                    cur.owned.nav_session_token = nav_session_token
+                if elevation_container_token is not None:
+                    cur.owned.elevation_container_token = elevation_container_token
+                self.store.save(cur)
+                still_mine = (
+                    still_owner
+                    and not self.store.is_stop_requested()
+                    and cur.phase == "STARTING"
+                )
+                return still_mine, handed_off_to_stop, False
+
+            # Timed-out late return (`cur.phase == "FAULT"`, `cur.in_flight_run_id == expected_run_id`):
+            # Keep `in_flight_*` set until `_self_clean_late_spawn` finishes cleaning our late resource!
+            return False, False, True
 
     def _self_clean_late_spawn(
         self,
         *,
+        expected_run_id: str,
         nav_session: Optional[tuple[str, Optional[str]]] = None,
         stop_elev: Optional[tuple[bool, Optional[str]]] = None,
         livo_session: Optional[tuple[str, Optional[str]]] = None,
     ) -> None:
-        """Clean up a stage whose external spawn finished after `stop()` invalidated our run_id."""
-        if nav_session:
-            self.tmux.stop_session(nav_session[0], expected_token=nav_session[1], grace_seconds=1.5)
-        if stop_elev and stop_elev[0]:
-            self.docker.stop_container(
-                ELEVATION_CONTAINER_NAME, expected_token=stop_elev[1], timeout_s=8
-            )
-        if livo_session:
-            if livo_session[0] == "livo_system":
-                stop_livo_sh = self.livo_dir / "stop_livo.sh"
-                if stop_livo_sh.is_file():
-                    self.runner.run(["/bin/bash", str(stop_livo_sh)], timeout=8.0)
+        """Clean up ONLY resources verified to belong to `expected_run_id` after a timed-out stop, then clear `in_flight_*`."""
+        cur_check = self.store.load()
+        if cur_check.in_flight_run_id != expected_run_id or cur_check.run_id is not None:
+            return
+
+        if nav_session and nav_session[1]:
             self.tmux.stop_session(
-                livo_session[0], expected_token=livo_session[1], grace_seconds=2.0
+                nav_session[0], expected_token=nav_session[1], require_token=True, grace_seconds=1.5
             )
+        if stop_elev and stop_elev[0] and stop_elev[1]:
+            self.docker.stop_container(
+                ELEVATION_CONTAINER_NAME,
+                expected_token=stop_elev[1],
+                require_token=True,
+                timeout_s=8,
+            )
+        if livo_session and livo_session[1]:
+            self.tmux.stop_session(
+                livo_session[0],
+                expected_token=livo_session[1],
+                require_token=True,
+                grace_seconds=2.0,
+            )
+
+        try:
+            with self.store.short_lock():
+                cur = self.store.load()
+                if cur.in_flight_run_id == expected_run_id:
+                    cur.in_flight_stage = None
+                    cur.in_flight_run_id = None
+                    cur.in_flight_owner_pid = None
+                    if nav_session and cur.owned.nav_tmux_session == nav_session[0]:
+                        cur.owned.nav_tmux_session = None
+                        cur.owned.nav_session_token = None
+                    if stop_elev and stop_elev[0]:
+                        cur.owned.started_elevation_container = False
+                        cur.owned.elevation_container_token = None
+                    if livo_session and cur.owned.livo_tmux_session == livo_session[0]:
+                        cur.owned.livo_tmux_session = None
+                        cur.owned.livo_session_token = None
+                    self.store.save(cur)
+        except OSError:
+            self.store.mark_fault_latch("late_clean_save_failed")
 
     def _abort_interrupted_start(self, msg: str, expected_run_id: str) -> StackActionResult:
         cur = self.store.load()
@@ -1098,6 +1329,7 @@ class StackManager:
             owned = OwnedResources(**state.owned.__dict__)
             state.in_flight_stage = None
             state.in_flight_run_id = None
+            state.in_flight_owner_pid = None
             self.store.save(state)
 
         rollback_notes: List[str] = list(extra_details or [])
@@ -1105,7 +1337,10 @@ class StackManager:
 
         if owned.nav_tmux_session:
             ok, msg = self.tmux.stop_session(
-                owned.nav_tmux_session, expected_token=owned.nav_session_token, grace_seconds=2.0
+                owned.nav_tmux_session,
+                expected_token=owned.nav_session_token,
+                require_token=True,
+                grace_seconds=2.0,
             )
             if ok:
                 rollback_notes.append(f"已回滚导航会话：{owned.nav_tmux_session}")
@@ -1118,6 +1353,7 @@ class StackManager:
             ok, msg = self.docker.stop_container(
                 ELEVATION_CONTAINER_NAME,
                 expected_token=owned.elevation_container_token,
+                require_token=True,
                 timeout_s=10,
             )
             if ok:
@@ -1128,12 +1364,11 @@ class StackManager:
                 remaining.elevation_container_token = owned.elevation_container_token
 
         if owned.livo_tmux_session:
-            if owned.livo_tmux_session == "livo_system":
-                stop_livo_sh = self.livo_dir / "stop_livo.sh"
-                if stop_livo_sh.is_file():
-                    self.runner.run(["/bin/bash", str(stop_livo_sh)], timeout=10.0)
             ok, msg = self.tmux.stop_session(
-                owned.livo_tmux_session, expected_token=owned.livo_session_token, grace_seconds=2.0
+                owned.livo_tmux_session,
+                expected_token=owned.livo_session_token,
+                require_token=True,
+                grace_seconds=2.5,
             )
             if ok:
                 rollback_notes.append(f"已回滚定位会话：{owned.livo_tmux_session}")
@@ -1144,12 +1379,12 @@ class StackManager:
 
         with self.store.short_lock():
             cur = self.store.load()
-            # Strictly bind commit to expected_run_id so stale rollback never clobbers a newer run!
             if cur.run_id == expected_run_id:
                 cur.phase = "FAULT"
                 cur.run_id = None
                 cur.in_flight_stage = None
                 cur.in_flight_run_id = None
+                cur.in_flight_owner_pid = None
                 cur.fault_reason = reason
                 cur.owned = remaining
                 self.store.save(cur)
@@ -1161,6 +1396,7 @@ class StackManager:
         spec: ProfileSpec,
         *,
         nav_session: str,
+        nav_token: Optional[str] = None,
         timeout_s: float,
         should_abort: Callable[[], bool],
     ) -> tuple[bool, List[str], Optional[RosGraphSnapshot]]:
@@ -1208,7 +1444,9 @@ class StackManager:
                 else:
                     # Verify local PID ownership against our claimed nav_session pane tree when resolvable
                     sole_pub = snap.cmd_vel_publishers[0]
-                    pane_tree_pids = self.tmux.list_pane_tree_pids(nav_session)
+                    pane_tree_pids = self.tmux.list_pane_tree_pids(
+                        nav_session, expected_token=nav_token
+                    )
                     if sole_pub.local_pids and pane_tree_pids:
                         if not (set(sole_pub.local_pids) & set(pane_tree_pids)):
                             return (

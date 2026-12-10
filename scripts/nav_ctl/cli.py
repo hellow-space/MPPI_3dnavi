@@ -149,7 +149,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_bg = sub.add_parser("_finalize-bag-bg")
     p_bg.add_argument("--recorder-id", required=True)
     p_bg.add_argument("--session", required=True)
+    p_bg.add_argument("--session-token", default="")
     p_bg.add_argument("--bag-dir", default="")
+    p_bg.add_argument("--send-sigint", action="store_true")
 
     # Internal legacy arbitration entrypoint used by scripts/navigation.sh
     p_nav_only = sub.add_parser("_nav-session")
@@ -277,11 +279,13 @@ def main(argv: Optional[List[str]] = None) -> int:
 
         if args.cmd == "_finalize-bag-bg":
             rec_mgr = BagRecorderManager(project_root, store)
-            clean = rec_mgr._wait_for_recorder_exit(args.session, timeout_s=15.0)
-            res = rec_mgr.finalize_by_recorder_id(
+            res = rec_mgr.run_detached_finalize(
                 expected_recorder_id=args.recorder_id,
+                session=args.session,
+                session_token=args.session_token,
                 bag_dir=Path(args.bag_dir) if args.bag_dir else None,
-                clean_stop=clean,
+                send_sigint=args.send_sigint,
+                flush_timeout_s=15.0,
             )
             for line in res.details:
                 print(line)

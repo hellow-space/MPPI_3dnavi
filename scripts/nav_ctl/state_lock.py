@@ -100,6 +100,7 @@ class StateStore:
         self.recorder_lock_path = self.runtime_dir / "recorder.lock"
         self.teardown_lock_path = self.runtime_dir / "teardown.lock"
         self.stop_flag_path = self.runtime_dir / "stop_requested.flag"
+        self.fault_marker_path = self.runtime_dir / "fault_latched.flag"
         self.logs_dir = self.runtime_dir / "logs"
 
     @contextmanager
@@ -196,3 +197,29 @@ class StateStore:
 
     def is_stop_requested(self) -> bool:
         return self.stop_flag_path.exists()
+
+    def mark_fault_latch(self, reason: str = "state_write_failed") -> None:
+        """Zero-byte fallback fault marker that survives ENOSPC when JSON state cannot be written."""
+        try:
+            _atomic_write_json(
+                self.fault_marker_path, {"marked_at": utc_now_iso(), "reason": reason}
+            )
+        except OSError:
+            try:
+                fd = os.open(
+                    str(self.fault_marker_path),
+                    os.O_CREAT | os.O_WRONLY | os.O_TRUNC | getattr(os, "O_CLOEXEC", 0),
+                    0o600,
+                )
+                os.close(fd)
+            except OSError:
+                pass
+
+    def clear_fault_latch(self) -> None:
+        try:
+            self.fault_marker_path.unlink()
+        except OSError:
+            pass
+
+    def has_fault_latch(self) -> bool:
+        return self.fault_marker_path.exists()

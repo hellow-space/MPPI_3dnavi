@@ -102,7 +102,7 @@ class HeightStackTest(unittest.TestCase):
             )
             (livo_dir / "stop_livo.sh").chmod(0o755)
 
-            # docker inspect reports running; docker stop fails with rc=1!
+            # docker inspect reports running (matches both name and container ID 'cid_1'); docker stop fails with rc=1!
             (fake_bin / "docker").write_text(
                 '#!/bin/sh\n'
                 'echo "docker $*" >> "$CALL_LOG"\n'
@@ -159,7 +159,10 @@ class HeightStackTest(unittest.TestCase):
                     )
                     self.assertEqual(result.returncode, 1)
                     calls = log.read_text().splitlines()
-                    self.assertTrue(any("docker stop --timeout 10 elevation_env" in c for c in calls))
+                    self.assertTrue(
+                        any("docker stop --timeout 10 cid_1" in c for c in calls),
+                        f"Expected instance-ID docker stop, got calls={calls}",
+                    )
                     self.assertTrue(any("tmux has-session -t =livo_system" in c for c in calls))
                     saved = json.loads((state_dir / "runtime_state.json").read_text(encoding="utf-8"))
                     self.assertEqual(saved["phase"], "FAULT")

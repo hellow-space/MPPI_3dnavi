@@ -842,7 +842,7 @@ class BagVerifier:
             else None
         )
 
-        # 1. Time-windowed TF chain reachability: map -> ... -> base_link
+        # 1. Time-windowed TF concurrent edge coverage: map -> ... -> base_link
         tf_eval = self._evaluate_windowed_tf(
             bag_start_ns=bag_start_ns,
             bag_end_ns=bag_end_ns,
@@ -850,7 +850,7 @@ class BagVerifier:
             deser=deser,
         )
         metrics["tf_window_check"] = tf_eval
-        metrics["tf_map_to_base_link_reconstructable"] = (
+        metrics["tf_window_edge_coverage_ok"] = (
             tf_eval["window_valid"] == tf_eval["window_total"] and tf_eval["window_total"] > 0
         )
 
@@ -858,25 +858,26 @@ class BagVerifier:
             escalate("FAIL")
             if tf_eval["topology_ever_connected"]:
                 items.append(
-                    "TF 链错时断裂：全包静态合并存在拓扑路径，但在同一 1.0s 时间窗内无法同时重建 map <-> base_link！"
+                    "TF 同时段边覆盖错时断裂：全包静态合并存在拓扑路径，但在同一 1.0s 时间窗内不存在同时段 map <-> base_link 连通边！"
                 )
             else:
-                items.append("TF 链断裂：无法从 /tf + /tf_static 重建 map 到 base_link 变换！")
+                items.append("TF 链断裂：/tf + /tf_static 缺少 map 到 base_link 连通边！")
         elif not tf_eval["active_window_all_connected"] or tf_eval["window_coverage_ratio"] < 0.85:
             escalate("FAIL")
             items.append(
-                f"TF 链时间窗断流：map <-> base_link 仅在 {tf_eval['window_valid']}/{tf_eval['window_total']} "
-                f"({tf_eval['window_coverage_ratio']*100:.0f}%) 窗口可重建（活跃运动期存在断链）！"
+                f"TF 同时段边覆盖断流：map <-> base_link 仅在 {tf_eval['window_valid']}/{tf_eval['window_total']} "
+                f"({tf_eval['window_coverage_ratio']*100:.0f}%) 采样窗内同时段连通（活跃运动期存在断链）！"
             )
         elif tf_eval["window_coverage_ratio"] < 1.0:
             escalate("WARN")
             items.append(
-                f"TF 链首尾局部空档：map <-> base_link 在 {tf_eval['window_valid']}/{tf_eval['window_total']} "
-                f"({tf_eval['window_coverage_ratio']*100:.0f}%) 窗口可重建（非活跃期边界）。"
+                f"TF 同时段边覆盖首尾局部空档：map <-> base_link 在 {tf_eval['window_valid']}/{tf_eval['window_total']} "
+                f"({tf_eval['window_coverage_ratio']*100:.0f}%) 采样窗内同时段连通（非活跃期边界）。"
             )
         else:
             items.append(
-                f"TF 链时间窗校验通过：map <-> base_link 在 {tf_eval['window_valid']}/{tf_eval['window_total']} (100%) 采样窗口内连续可重建。"
+                f"TF 同时段边覆盖校验通过：map <-> base_link 在 {tf_eval['window_valid']}/{tf_eval['window_total']} (100%) "
+                "采样窗内存在同时段连通边（注：此快检为边覆盖校验，未执行完整 tf2 数值插值查询）。"
             )
 
         # 2. NaN / Inf in velocity commands
@@ -1001,18 +1002,14 @@ class BagVerifier:
                         f"GridMap 消息头延迟：P95={p95*1000:.0f} ms，Max={max_age*1000:.0f} ms (<= 1.0 s)"
                     )
 
-                # Check if independent pointcloud-fusion source-age diagnostic exists
-                has_fusion_source_evidence = bool(
-                    "/elevation_mapping_node/fusion_diagnostics" in topic_meta
-                    or manifest.get("verified_source_fusion_age")
+                # v1 NEVER allows a topic-table entry or manifest boolean to bypass INDETERMINATE!
+                # True source-scan fusion age requires decoding & pairing an independent fusion diagnostics stream.
+                metrics["elevation_source_fusion_age_verifiable"] = False
+                escalate("INDETERMINATE")
+                items.append(
+                    "高程图真实点云源融合年龄【不可判定】：首版验包仅测量 GridMap header.stamp（图发布时刻，"
+                    "实机曾记录 10Hz 图头新鲜但底层源点云滞后 ~56s），未接入经解码配对的源融合年龄诊断流，不给出源新鲜绿灯。"
                 )
-                metrics["elevation_source_fusion_age_verifiable"] = has_fusion_source_evidence
-                if not has_fusion_source_evidence:
-                    escalate("INDETERMINATE")
-                    items.append(
-                        "高程图真实点云源融合年龄【不可判定】：GridMap header.stamp 仅代表图发布时刻"
-                        "（实机曾记录 10Hz 图头新鲜但底层源点云滞后 ~56s），当前包无独立源融合年龄诊断证据。"
-                    )
 
         summary = {
             "PASS": "未发现解码失败、时间窗 TF 断链、NaN/Inf 速度指令或活跃期断流。",

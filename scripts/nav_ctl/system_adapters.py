@@ -1,4 +1,4 @@
-"""Injectable OS, tmux, Docker, Git, and disk adapters with tri-state observability."""
+"""Injectable OS, tmux, Docker, Git, and disk adapters with tri-state observability and strict instance-ID binding."""
 
 from __future__ import annotations
 
@@ -102,20 +102,39 @@ class CommandRunner:
                     pass
 
 
+def _parse_tmux_session_id(token: Optional[str]) -> Optional[str]:
+    """Extract immutable tmux session_id (e.g. '$3') from '<session_id>:<created>' token."""
+    if not token:
+        return None
+    head = token.split(":", 1)[0].strip()
+    return head if head else None
+
+
+def _parse_docker_container_id(token: Optional[str]) -> Optional[str]:
+    """Extract immutable Docker container ID from '<container_id>:<StartedAt>' token."""
+    if not token:
+        return None
+    head = token.split(":", 1)[0].strip()
+    return head if head else None
+
+
 class TmuxAdapter:
     def __init__(self, runner: CommandRunner) -> None:
         self.runner = runner
 
     def probe_session(self, session: str) -> Tuple[TriState, Optional[str], str]:
-        """Return (PRESENT|ABSENT|ERROR, session_token, detail)."""
+        """Return (PRESENT|ABSENT|ERROR, session_token '<id>:<created>', detail)."""
         res = self.runner.run(["tmux", "has-session", "-t", f"={session}"], timeout=3.0)
         if res.returncode == 0:
             tok = self.get_session_token(session)
             return TriState.PRESENT, tok, ""
         if res.returncode in (124, 127):
-            return TriState.ERROR, None, (res.stderr or res.stdout or f"tmux rc={res.returncode}").strip()
+            return (
+                TriState.ERROR,
+                None,
+                (res.stderr or res.stdout or f"tmux rc={res.returncode}").strip(),
+            )
         err_low = (res.stderr or "").lower()
-        # Standard tmux session-not-found / no-server exits 1
         if res.returncode == 1 and (
             not err_low
             or "can't find session" in err_low
@@ -125,6 +144,32 @@ class TmuxAdapter:
         ):
             return TriState.ABSENT, None, ""
         return TriState.ERROR, None, (res.stderr or f"tmux rc={res.returncode}").strip()
+
+    def probe_token_alive(self, expected_token: str) -> Tuple[TriState, str]:
+        """Verify whether the EXACT tmux session instance matching `expected_token` still exists."""
+        res = self.runner.run(
+            [
+                "tmux",
+                "list-sessions",
+                "-F",
+                "#{session_name}\t#{session_id}:#{session_created}",
+            ],
+            timeout=3.0,
+        )
+        if res.returncode == 0:
+            for line in res.stdout.splitlines():
+                parts = line.split("\t", 1)
+                if len(parts) == 2 and parts[1].strip() == expected_token:
+                    return TriState.PRESENT, ""
+            return TriState.ABSENT, ""
+        err_low = (res.stderr or "").lower()
+        if res.returncode == 1 and (
+            not err_low
+            or "no server running" in err_low
+            or "error connecting to" in err_low
+        ):
+            return TriState.ABSENT, ""
+        return TriState.ERROR, (res.stderr or f"tmux list-sessions rc={res.returncode}").strip()
 
     def has_session(self, session: str) -> bool:
         state, _, _ = self.probe_session(session)
@@ -169,18 +214,43 @@ class TmuxAdapter:
         _, sessions, _ = self.list_sessions_tristate()
         return sessions
 
-    def list_panes(self, session: str) -> List[str]:
+    def _target_for(self, session: str, expected_token: Optional[str]) -> str:
+        """Prefer immutable tmux session_id ('$N') over mutable session name whenever token is known."""
+        sid = _parse_tmux_session_id(expected_token)
+        if sid:
+            return sid
+        return f"={session}"
+
+    def list_panes(self, target: str) -> List[str]:
         res = self.runner.run(
-            ["tmux", "list-panes", "-s", "-t", f"={session}", "-F", "#{pane_id}"], timeout=3.0
+            ["tmux", "list-panes", "-s", "-t", target, "-F", "#{pane_id}"], timeout=3.0
         )
         if res.returncode != 0:
             return []
         return [line.strip() for line in res.stdout.splitlines() if line.strip()]
 
-    def list_pane_tree_pids(self, session: str) -> List[int]:
-        """Return pane root PIDs and direct/descendant PIDs belonging to a tmux session."""
+    def list_panes_with_dead_flag(self, target: str) -> List[Tuple[str, bool]]:
         res = self.runner.run(
-            ["tmux", "list-panes", "-s", "-t", f"={session}", "-F", "#{pane_pid}"], timeout=3.0
+            ["tmux", "list-panes", "-s", "-t", target, "-F", "#{pane_id} #{pane_dead}"],
+            timeout=3.0,
+        )
+        if res.returncode != 0:
+            return []
+        panes: List[Tuple[str, bool]] = []
+        for line in res.stdout.splitlines():
+            parts = line.strip().split()
+            if not parts:
+                continue
+            pid = parts[0]
+            dead = len(parts) >= 2 and parts[1] == "1"
+            panes.append((pid, dead))
+        return panes
+
+    def list_pane_tree_pids(self, session: str, expected_token: Optional[str] = None) -> List[int]:
+        """Return pane root PIDs and direct/descendant PIDs belonging to a tmux session."""
+        target = self._target_for(session, expected_token)
+        res = self.runner.run(
+            ["tmux", "list-panes", "-s", "-t", target, "-F", "#{pane_pid}"], timeout=3.0
         )
         if res.returncode != 0:
             return []
@@ -207,78 +277,119 @@ class TmuxAdapter:
                     queue.append(ch)
         return all_pids
 
-    def list_panes_with_dead_flag(self, session: str) -> List[Tuple[str, bool]]:
-        res = self.runner.run(
-            ["tmux", "list-panes", "-s", "-t", f"={session}", "-F", "#{pane_id} #{pane_dead}"],
-            timeout=3.0,
-        )
-        if res.returncode != 0:
-            return []
-        panes: List[Tuple[str, bool]] = []
-        for line in res.stdout.splitlines():
-            parts = line.strip().split()
-            if not parts:
-                continue
-            pid = parts[0]
-            dead = len(parts) >= 2 and parts[1] == "1"
-            panes.append((pid, dead))
-        return panes
+    def send_sigint(
+        self,
+        session: str,
+        *,
+        expected_token: Optional[str] = None,
+        require_token: bool = True,
+    ) -> Tuple[bool, str]:
+        """Send Ctrl-C to every non-dead pane of the verified session instance (targeted by session_id)."""
+        if require_token:
+            if not expected_token:
+                return False, f"会话 {session} 缺少实例 token，拒绝按名称发 SIGINT"
+            st_tok, err_tok = self.probe_token_alive(expected_token)
+            if st_tok == TriState.ERROR:
+                return False, f"核验会话实例 {expected_token} 失败：{err_tok}"
+            if st_tok == TriState.ABSENT:
+                return False, f"认领实例 {expected_token} 已不存在或已被同名新会话替换，拒绝发 SIGINT"
 
-    def send_sigint(self, session: str) -> None:
-        panes = self.list_panes_with_dead_flag(session)
+        target = self._target_for(session, expected_token)
+        panes = self.list_panes_with_dead_flag(target)
         if panes:
             for pane_id, is_dead in panes:
                 if not is_dead:
                     self.runner.run(["tmux", "send-keys", "-t", pane_id, "C-c"], timeout=2.0)
-            return
-        for pane in self.list_panes(session):
+            return True, "ok"
+        for pane in self.list_panes(target):
             self.runner.run(["tmux", "send-keys", "-t", pane, "C-c"], timeout=2.0)
+        return True, "ok"
 
     def stop_session(
         self,
         session: str,
         *,
         expected_token: Optional[str] = None,
+        require_token: bool = True,
         grace_seconds: float = 2.0,
         wait_panes_dead: bool = False,
         preserve_on_timeout: bool = False,
     ) -> Tuple[bool, str]:
+        """End-to-end instance-bound stop: never kills a foreign session that reuses `session` name."""
         state, cur_tok, err = self.probe_session(session)
-        if state == TriState.ABSENT:
-            return True, "已不存在"
         if state == TriState.ERROR:
             return False, f"检查 tmux 会话失败：{err}"
-        if expected_token and cur_tok and cur_tok != expected_token:
-            return (
-                False,
-                f"会话身份不匹配（期望 {expected_token}，当前 {cur_tok}），拒绝误杀后起同名会话",
-            )
 
-        self.send_sigint(session)
+        if require_token:
+            if not expected_token:
+                if state == TriState.ABSENT:
+                    return True, "已不存在"
+                return False, f"会话 {session} 缺少实例 token，拒绝按名称盲杀"
+            st_inst, err_inst = self.probe_token_alive(expected_token)
+            if st_inst == TriState.ERROR:
+                return False, f"核验会话实例 {expected_token} 失败：{err_inst}"
+            if st_inst == TriState.ABSENT:
+                if state == TriState.PRESENT:
+                    return (
+                        False,
+                        f"会话身份不匹配（期望 {expected_token}，当前同名会话 {cur_tok or '未知'}），拒绝误杀外部同名会话",
+                    )
+                return True, "已不存在"
+        else:
+            if state == TriState.ABSENT:
+                return True, "已不存在"
+
+        target = self._target_for(session, expected_token)
+        ok_sig, msg_sig = self.send_sigint(
+            session, expected_token=expected_token, require_token=require_token
+        )
+        if not ok_sig:
+            return False, msg_sig
+
         deadline = time.monotonic() + max(0.2, grace_seconds)
         while time.monotonic() < deadline:
-            st_now, _, _ = self.probe_session(session)
+            if expected_token:
+                st_now, _ = self.probe_token_alive(expected_token)
+            else:
+                st_now, _, _ = self.probe_session(session)
             if st_now == TriState.ABSENT:
-                return True, "已优雅退出"
+                # Our claimed instance A is GONE (even if a foreign session B took the name!)
+                return True, "认领实例已优雅退出"
             if wait_panes_dead:
-                panes = self.list_panes_with_dead_flag(session)
+                panes = self.list_panes_with_dead_flag(target)
                 if panes and all(is_dead for _, is_dead in panes):
                     break
             time.sleep(0.15)
         else:
             if preserve_on_timeout:
-                st_still, _, _ = self.probe_session(session)
+                st_still = (
+                    self.probe_token_alive(expected_token)[0]
+                    if expected_token
+                    else self.probe_session(session)[0]
+                )
                 if st_still != TriState.ABSENT:
                     return (
                         False,
-                        f"等待 {grace_seconds:.1f}s 超时，保留会话 {session} 以便完成写盘（请稍后重试停止）",
+                        f"等待 {grace_seconds:.1f}s 超时，保留会话 {session}({expected_token}) 以便完成写盘（请稍后重试停止）",
                     )
 
-        self.runner.run(["tmux", "kill-session", "-t", f"={session}"], timeout=3.0)
-        st_final, _, err_final = self.probe_session(session)
+        # Re-verify exact instance identity immediately BEFORE kill-session!
+        if expected_token:
+            st_prekill, err_prekill = self.probe_token_alive(expected_token)
+            if st_prekill == TriState.ABSENT:
+                return True, "认领实例已退出（未越权终止后续同名会话）"
+            if st_prekill == TriState.ERROR:
+                return False, f"kill 前核验实例身份失败：{err_prekill}"
+
+        self.runner.run(["tmux", "kill-session", "-t", target], timeout=3.0)
+
+        if expected_token:
+            st_final, err_final = self.probe_token_alive(expected_token)
+        else:
+            st_final, _, err_final = self.probe_session(session)
         if st_final == TriState.ABSENT:
-            return True, "已终止会话"
-        return False, f"会话仍存活或状态不可确认 ({st_final.value}: {err_final})"
+            return True, "已终止认领会话实例"
+        return False, f"认领会话实例仍存活或状态不可确认 ({st_final.value}: {err_final})"
 
     def set_global_env(self, key: str, value: str) -> None:
         if self.list_sessions():
@@ -290,7 +401,7 @@ class DockerAdapter:
         self.runner = runner
 
     def probe_container(self, container: str) -> Tuple[TriState, Optional[str], str]:
-        """Return (PRESENT if running | ABSENT if stopped/not-found | ERROR if daemon error, token, detail)."""
+        """Return (PRESENT if running | ABSENT if stopped/not-found | ERROR if daemon error, token '<id>:<StartedAt>', detail)."""
         res = self.runner.run(
             [
                 "docker",
@@ -323,25 +434,35 @@ class DockerAdapter:
         container: str,
         *,
         expected_token: Optional[str] = None,
+        require_token: bool = True,
         timeout_s: int = 10,
     ) -> Tuple[bool, str]:
+        """Instance-bound container stop: targets immutable container ID and rejects missing/mismatched token."""
         st, cur_tok, err = self.probe_container(container)
         if st == TriState.ABSENT:
             return True, "容器未运行"
         if st == TriState.ERROR:
             return False, f"检查容器状态失败：{err}"
-        if expected_token and cur_tok and cur_tok != expected_token:
-            return (
-                False,
-                f"容器启动实例不匹配（期望 {expected_token}，当前 {cur_tok}），拒绝误停外部容器实例",
-            )
+
+        if require_token:
+            if not expected_token or not cur_tok:
+                return False, f"容器 {container} 缺少实例 token（期望={expected_token}，当前={cur_tok}），拒绝按名称盲停"
+            if cur_tok != expected_token:
+                return (
+                    False,
+                    f"容器启动实例不匹配（期望 {expected_token}，当前 {cur_tok}），拒绝误停外部容器实例",
+                )
+
+        target = _parse_docker_container_id(expected_token) or container
         self.runner.run(
-            ["docker", "stop", "--timeout", str(timeout_s), container],
+            ["docker", "stop", "--timeout", str(timeout_s), target],
             timeout=float(timeout_s + 8),
         )
-        st_after, _, err_after = self.probe_container(container)
+        st_after, tok_after, err_after = self.probe_container(target)
         if st_after == TriState.ABSENT:
-            return True, "容器已停止"
+            return True, "认领容器实例已停止"
+        if expected_token and tok_after and tok_after != expected_token:
+            return False, f"容器已被替换重启为新实例 ({tok_after})"
         return False, f"容器停止后仍运行或不可确认 ({st_after.value}: {err_after})"
 
 
@@ -366,7 +487,6 @@ def find_local_ros_node_pids(node_name: str, runner: CommandRunner) -> List[int]
     base = node_name.lstrip("/").split("/")[-1]
     if not base:
         return []
-    # Match either `__node:=keep_alive_zero` or script name `keep_zero.py` for `/keep_alive_zero`
     patterns = [f"__node:={base}", f"/{base}([[:space:]]|$)"]
     if base == "keep_alive_zero":
         patterns.append("keep_zero\\.py")
