@@ -4,12 +4,16 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import Enum
+import http.client
+import json
 import os
 from pathlib import Path
 import shutil
+import socket
 import subprocess
 import time
-from typing import Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from urllib.parse import quote
 
 
 class TriState(str, Enum):
@@ -446,12 +450,81 @@ class TmuxAdapter:
             self.runner.run(["tmux", "set-environment", "-g", key, value], timeout=2.0)
 
 
+class _UnixSocketHTTPConnection(http.client.HTTPConnection):
+    """Minimal stdlib HTTP-over-Unix-domain-socket client for Docker Engine API (zero external deps)."""
+
+    def __init__(self, socket_path: str, timeout: float = 10.0) -> None:
+        super().__init__("localhost", timeout=timeout)
+        self._socket_path = socket_path
+
+    def connect(self) -> None:
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(self.timeout)
+        sock.connect(self._socket_path)
+        self.sock = sock
+
+
+def _resolve_docker_unix_socket(override: Optional[str] = None) -> Optional[str]:
+    raw = override or os.environ.get("MPPI_DOCKER_SOCKET") or os.environ.get("DOCKER_HOST") or ""
+    if not raw:
+        return "/var/run/docker.sock"
+    if raw.startswith("unix://"):
+        return raw[len("unix://") :]
+    if raw.startswith("/"):
+        return raw
+    return None
+
+
 class DockerAdapter:
-    def __init__(self, runner: CommandRunner) -> None:
+    def __init__(self, runner: CommandRunner, socket_path: Optional[str] = None) -> None:
         self.runner = runner
+        self._socket_override = socket_path
+
+    def _engine_request(
+        self, method: str, path: str, *, timeout: float = 10.0
+    ) -> Tuple[Optional[int], Any, str]:
+        """Execute a Docker Engine API request over Unix socket. Returns (status_code, parsed_json_or_text, err)."""
+        sock_path = _resolve_docker_unix_socket(self._socket_override)
+        if not sock_path:
+            return None, None, "不支持非 unix:// 的 DOCKER_HOST"
+        conn = _UnixSocketHTTPConnection(sock_path, timeout=timeout)
+        try:
+            conn.request(method, path, headers={"Host": "localhost"})
+            resp = conn.getresponse()
+            body = resp.read().decode("utf-8", "replace").strip()
+            parsed: Any = None
+            if body:
+                try:
+                    parsed = json.loads(body)
+                except json.JSONDecodeError:
+                    parsed = body
+            return resp.status, parsed, ""
+        except OSError as exc:
+            return None, None, str(exc)
+        finally:
+            try:
+                conn.close()
+            except Exception:
+                pass
 
     def probe_container(self, container: str) -> Tuple[TriState, Optional[str], str]:
         """Return (PRESENT if running | ABSENT if stopped/not-found | ERROR if daemon error, token '<id>:<StartedAt>', detail)."""
+        # Prefer direct Unix Engine API when socket override or explicit DOCKER_HOST=unix:// is set
+        if self._socket_override or os.environ.get("MPPI_DOCKER_SOCKET"):
+            status, data, err = self._engine_request(
+                "GET", f"/containers/{quote(container, safe='')}/json", timeout=5.0
+            )
+            if status == 200 and isinstance(data, dict):
+                st_obj = data.get("State") or {}
+                running = bool(st_obj.get("Running", False))
+                cid = str(data.get("Id") or "").strip()
+                started_at = str(st_obj.get("StartedAt") or "").strip()
+                tok = f"{cid}:{started_at}" if cid else None
+                return (TriState.PRESENT if running else TriState.ABSENT), tok, ""
+            if status == 404:
+                return TriState.ABSENT, None, ""
+            return TriState.ERROR, None, err or f"Docker Engine API HTTP {status}: {data}"
+
         res = self.runner.run(
             [
                 "docker",
@@ -479,6 +552,75 @@ class DockerAdapter:
     def start_container(self, container: str) -> CmdResult:
         return self.runner.run(["docker", "start", container], timeout=15.0)
 
+    def start_container_exclusive(
+        self, container: str, *, timeout: float = 15.0
+    ) -> Tuple[bool, Optional[str], str]:
+        """Atomically start `container` by immutable container ID and distinguish HTTP 204 (we started it) vs 304 (already running).
+
+        - If Engine API returns 204: WE started it -> inspect `<id>:<StartedAt>` and return (True, token, 'STARTED_204').
+        - If Engine API returns 304: container was ALREADY running externally -> REFUSE claim (False, None, 'ALREADY_RUNNING_304')!
+        - Falls back to CommandRunner ONLY when runner is a test stub (not raw CommandRunner) and no explicit unix socket is configured.
+        """
+        use_engine_api = bool(
+            self._socket_override
+            or os.environ.get("MPPI_DOCKER_SOCKET")
+            or type(self.runner) is CommandRunner
+        )
+        if use_engine_api:
+            st_code, data, err = self._engine_request(
+                "GET", f"/containers/{quote(container, safe='')}/json", timeout=5.0
+            )
+            if st_code == 404:
+                return False, None, f"容器 {container} 不存在 (HTTP 404)"
+            if st_code != 200 or not isinstance(data, dict):
+                return False, None, f"查询容器 {container} 失败：{err or f'HTTP {st_code}: {data}'}"
+            cid = str(data.get("Id") or "").strip()
+            st_obj = data.get("State") or {}
+            if not cid:
+                return False, None, f"容器 {container} 未返回有效 Id"
+            if bool(st_obj.get("Running", False)):
+                return False, None, f"ALREADY_RUNNING_304: 容器 {container}({cid[:12]}) 已在运行，拒绝接管外部实例"
+
+            # Atomic start by immutable container ID: 204 = we started it; 304 = already running externally!
+            start_code, start_body, start_err = self._engine_request(
+                "POST", f"/containers/{quote(cid, safe='')}/start", timeout=timeout
+            )
+            if start_code == 304:
+                return False, None, f"ALREADY_RUNNING_304: 容器 {container}({cid[:12]}) 在启动瞬间已由外部运行，拒绝认领"
+            if start_code != 204:
+                return (
+                    False,
+                    None,
+                    f"Docker Engine 启动容器失败：{start_err or f'HTTP {start_code}: {start_body}'}",
+                )
+
+            post_code, post_data, post_err = self._engine_request(
+                "GET", f"/containers/{quote(cid, safe='')}/json", timeout=5.0
+            )
+            if post_code != 200 or not isinstance(post_data, dict):
+                return False, None, f"启动后查询容器实例 token 失败：{post_err or f'HTTP {post_code}'}"
+            post_st = post_data.get("State") or {}
+            started_at = str(post_st.get("StartedAt") or "").strip()
+            if not bool(post_st.get("Running", False)) or not started_at:
+                return False, None, f"容器 {container}({cid[:12]}) 启动后状态未就绪"
+            return True, f"{cid}:{started_at}", "STARTED_204"
+
+        # Test-stub fallback path (for injected FakeSystemRunner): requires runner to support exclusive start status!
+        res = self.runner.run(["docker", "start-exclusive", container], timeout=timeout)
+        if res.returncode == 34 or "ALREADY_RUNNING_304" in (res.stderr or res.stdout):
+            return False, None, f"ALREADY_RUNNING_304: 容器 {container} 已由外部运行，拒绝认领"
+        if res.returncode != 0:
+            return False, None, (res.stderr or res.stdout or f"docker start rc={res.returncode}").strip()
+        tok = ""
+        for line in res.stdout.splitlines():
+            line = line.strip()
+            if line and ":" in line:
+                tok = line
+                break
+        if not tok:
+            return False, None, "docker start-exclusive 未返回实例 token"
+        return True, tok, "STARTED_204"
+
     def stop_container(
         self,
         container: str,
@@ -504,10 +646,19 @@ class DockerAdapter:
                 )
 
         target = _parse_docker_container_id(expected_token) or container
-        self.runner.run(
-            ["docker", "stop", "--timeout", str(timeout_s), target],
-            timeout=float(timeout_s + 8),
-        )
+        if self._socket_override or os.environ.get("MPPI_DOCKER_SOCKET"):
+            code, body, stop_err = self._engine_request(
+                "POST",
+                f"/containers/{quote(target, safe='')}/stop?t={int(timeout_s)}",
+                timeout=float(timeout_s + 8),
+            )
+            if code not in (204, 304, 404):
+                return False, f"Docker Engine 停止容器失败：{stop_err or f'HTTP {code}: {body}'}"
+        else:
+            self.runner.run(
+                ["docker", "stop", "--timeout", str(timeout_s), target],
+                timeout=float(timeout_s + 8),
+            )
         st_after, tok_after, err_after = self.probe_container(target)
         if st_after == TriState.ABSENT:
             return True, "认领容器实例已停止"

@@ -165,12 +165,30 @@ if [[ "${MPPI_NAV_CTL_HEADLESS:-0}" != "1" ]]; then
 fi
 run sleep "$LIVO_WAIT_SECONDS"
 
-start_elevation
-if ! "$DRY_RUN"; then
-    CREATED_ELEV_TOKEN=$(docker inspect -f '{{.Id}}:{{.State.StartedAt}}' elevation_env 2>/dev/null || true)
-    if [[ -n "$CREATED_ELEV_TOKEN" ]]; then
-        echo "MPPI_CREATED_ELEV_TOKEN=${CREATED_ELEV_TOKEN}"
+if "$DRY_RUN"; then
+    start_elevation
+else
+    echo '[2/3] 独占启动高程图容器（Docker Engine API 204/304 原子校验）'
+    CREATED_ELEV_LINE=$(
+        PYTHONPATH="$PROJECT_ROOT/scripts${PYTHONPATH:+:$PYTHONPATH}" \
+        python3 -m nav_ctl.cli --project-root "$PROJECT_ROOT" _docker-start-exclusive elevation_env
+    ) || exit 1
+    echo "$CREATED_ELEV_LINE"
+    if [[ "${MPPI_NAV_CTL_HEADLESS:-0}" != "1" ]]; then
+        elevation_command=$(cat <<'COMMAND'
+exec docker exec -it elevation_env bash -lc '
+cd /root/elevation_map &&
+source /opt/ros/humble/setup.bash &&
+source install/setup.bash &&
+export ROS_DOMAIN_ID=42 &&
+export RMW_IMPLEMENTATION=rmw_cyclonedds_cpp &&
+exec ros2 launch elevation_mapping_cupy raw_elevation.launch.py
+'
+COMMAND
+        )
+        gnome-terminal --window --title='Elevation Map' -- bash -c "$elevation_command"
     fi
+    sleep "$ELEVATION_WAIT_SECONDS"
 fi
 
 if ! "$DRY_RUN"; then

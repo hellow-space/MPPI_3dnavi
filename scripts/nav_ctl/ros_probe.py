@@ -21,6 +21,14 @@ class PublisherEndpoint:
     endpoint_gid: str = ""
     local_pids: List[int] = field(default_factory=list)
 
+    @property
+    def is_name_unresolved(self) -> bool:
+        """True while DDS graph has discovered the endpoint GID before participant name metadata settles."""
+        return (
+            "_NODE_NAME_UNKNOWN_" in self.node_full_name
+            or "_NODE_NAMESPACE_UNKNOWN_" in self.node_full_name
+        )
+
 
 @dataclass
 class TopicFreshness:
@@ -70,9 +78,17 @@ class RosGraphSnapshot:
 
     @property
     def unknown_cmd_vel_publishers(self) -> List[PublisherEndpoint]:
+        """Confirmed foreign publishers (excludes transient DDS-unresolved metadata names)."""
         return [
-            p for p in self.cmd_vel_publishers if p.node_full_name != EXPECTED_CMD_VEL_PUBLISHER
+            p
+            for p in self.cmd_vel_publishers
+            if p.node_full_name != EXPECTED_CMD_VEL_PUBLISHER and not p.is_name_unresolved
         ]
+
+    @property
+    def unresolved_cmd_vel_publishers(self) -> List[PublisherEndpoint]:
+        """Endpoints whose DDS GID is discovered but node name/namespace is not yet resolved."""
+        return [p for p in self.cmd_vel_publishers if p.is_name_unresolved]
 
 
 class RosProbe:

@@ -206,6 +206,16 @@ class FakeSystemRunner(CommandRunner):
                 if tok:
                     return CmdResult(0, f"true\t{tok}\n", "")
                 return CmdResult(0, "false\tstopped_id:0\n", "")
+            if sub == "start-exclusive":
+                if self.fail_docker_start:
+                    return CmdResult(1, "", "simulated docker start failure")
+                cname = argv[-1]
+                with self._lock:
+                    already = cname in self.docker_running
+                if already:
+                    return CmdResult(34, "", f"ALREADY_RUNNING_304: {cname}")
+                tok = self.add_docker_container(cname)
+                return CmdResult(0, f"{tok}\n", "")
             if sub == "start":
                 if self.fail_docker_start:
                     return CmdResult(1, "", "simulated docker start failure")
@@ -1395,6 +1405,231 @@ class NavCtlUnitTest(unittest.TestCase):
         self.assertEqual(runner.docker_running, {})
         self.assertEqual(runner.tmux_sessions.get("mppi_nav_height_obstacle"), "$ext2:1999000002")
 
+    def test_docker_exclusive_start_204_vs_304_over_real_unix_socket(self) -> None:
+        """P1 Round-4 Regression: real AF_UNIX Docker Engine API stub distinguishing 204 (claimed) vs 304 (external, refused & never stopped)."""
+        import http.server
+        import socketserver
+        from nav_ctl.cli import main as cli_main
+        from nav_ctl.system_adapters import DockerAdapter
+
+        sock_path = self.tmp_path / "fake_docker.sock"
+        state = {
+            "id": "deadbeef12345678",
+            "running": False,
+            "started_at": "0001-01-01T00:00:00Z",
+            "race_304_on_start": True,
+            "stop_calls": 0,
+        }
+
+        class _Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                pass
+
+            def do_GET(self):
+                if self.path in (
+                    "/containers/elevation_env/json",
+                    f"/containers/{state['id']}/json",
+                ):
+                    payload = json.dumps(
+                        {
+                            "Id": state["id"],
+                            "State": {
+                                "Running": state["running"],
+                                "StartedAt": state["started_at"],
+                            },
+                        }
+                    ).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.end_headers()
+                    self.wfile.write(payload)
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+            def do_POST(self):
+                if self.path == f"/containers/{state['id']}/start":
+                    if state["race_304_on_start"] or state["running"]:
+                        # Simulate external start racing in between GET and POST -> Docker Engine returns 304!
+                        state["running"] = True
+                        state["started_at"] = "2026-12-10T22:00:00Z"
+                        self.send_response(304)
+                        self.end_headers()
+                        return
+                    state["running"] = True
+                    state["started_at"] = "2026-12-10T23:40:00Z"
+                    self.send_response(204)
+                    self.end_headers()
+                    return
+                if self.path.startswith(f"/containers/{state['id']}/stop"):
+                    state["stop_calls"] += 1
+                    state["running"] = False
+                    self.send_response(204)
+                    self.end_headers()
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+        class _UnixServer(socketserver.UnixStreamServer):
+            allow_reuse_address = True
+
+        srv = _UnixServer(str(sock_path), _Handler)
+        srv_thread = threading.Thread(target=srv.serve_forever, daemon=True)
+        srv_thread.start()
+
+        old_sock_env = os.environ.get("MPPI_DOCKER_SOCKET")
+        try:
+            os.environ["MPPI_DOCKER_SOCKET"] = str(sock_path)
+
+            # 1. StackManager.start() hits 304 race -> refuses claim, rolls back LIVO, NEVER stops external container!
+            runner = FakeSystemRunner()
+            probe = FakeRosProbe(runner)
+            mgr = self._make_mgr(runner, probe)
+            r_304 = mgr.start("height_obstacle", livo_wait_s=0.02, elevation_wait_s=0.02)
+            self.assertFalse(r_304.ok)
+            self.assertEqual(r_304.code, "START_FAILED")
+            self.assertIn("ALREADY_RUNNING_304", r_304.message)
+            self.assertEqual(state["stop_calls"], 0, "External container was stopped after 304!")
+            self.assertTrue(state["running"])
+            self.assertNotIn("livo_system", runner.tmux_sessions)
+
+            # 2. Timing helper CLI `_docker-start-exclusive` also rejects 304 (rc=1)!
+            rc_304 = cli_main(
+                [
+                    "--project-root",
+                    str(PROJECT_ROOT),
+                    "--state-dir",
+                    str(self.store.runtime_dir),
+                    "_docker-start-exclusive",
+                    "elevation_env",
+                    "--socket",
+                    str(sock_path),
+                ]
+            )
+            self.assertEqual(rc_304, 1)
+            self.assertEqual(state["stop_calls"], 0)
+
+            # 3. Reset container to stopped + 204 normal start -> claims exact `<id>:<StartedAt>` token & stops by `<id>`!
+            state["running"] = False
+            state["race_304_on_start"] = False
+            state["started_at"] = "0001-01-01T00:00:00Z"
+            adapter = DockerAdapter(CommandRunner(), socket_path=str(sock_path))
+            ok_204, tok_204, code_204 = adapter.start_container_exclusive("elevation_env")
+            self.assertTrue(ok_204, code_204)
+            self.assertEqual(code_204, "STARTED_204")
+            self.assertEqual(tok_204, "deadbeef12345678:2026-12-10T23:40:00Z")
+
+            ok_stop, msg_stop = adapter.stop_container(
+                "elevation_env", expected_token=tok_204, require_token=True
+            )
+            self.assertTrue(ok_stop, msg_stop)
+            self.assertEqual(state["stop_calls"], 1)
+            self.assertFalse(state["running"])
+
+            # 4. Timing helper CLI `_docker-start-exclusive` succeeds (rc=0) on 204!
+            rc_204 = cli_main(
+                [
+                    "--project-root",
+                    str(PROJECT_ROOT),
+                    "--state-dir",
+                    str(self.store.runtime_dir),
+                    "_docker-start-exclusive",
+                    "elevation_env",
+                    "--socket",
+                    str(sock_path),
+                ]
+            )
+            self.assertEqual(rc_204, 0)
+            self.assertTrue(state["running"])
+        finally:
+            if old_sock_env is None:
+                os.environ.pop("MPPI_DOCKER_SOCKET", None)
+            else:
+                os.environ["MPPI_DOCKER_SOCKET"] = old_sock_env
+            srv.shutdown()
+            srv.server_close()
+
+    def test_unresolved_cmd_vel_endpoint_retries_without_relaxing_multi_pub_gate(self) -> None:
+        """Round-4 DDS Discovery Regression: transient single _NODE_NAME_UNKNOWN_ retries cleanly; never passes while unresolved; multi-pub still aborts immediately."""
+        runner = FakeSystemRunner()
+
+        class _TransientUnresolvedProbe(FakeRosProbe):
+            def __init__(self, r: FakeSystemRunner) -> None:
+                super().__init__(r)
+                self.readiness_polls = 0
+                self.mode = "resolve_on_2nd"
+
+            def snapshot(self, sample_topics=(), check_lifecycle=True, **kwargs):
+                snap = super().snapshot(
+                    sample_topics=sample_topics, check_lifecycle=check_lifecycle, **kwargs
+                )
+                if not check_lifecycle:
+                    return snap
+                self.readiness_polls += 1
+                if self.mode == "resolve_on_2nd" and self.readiness_polls == 1:
+                    snap.cmd_vel_publishers = [
+                        PublisherEndpoint(
+                            node_full_name="/_NODE_NAMESPACE_UNKNOWN_/_NODE_NAME_UNKNOWN_",
+                            endpoint_gid="aa00112233445566",
+                            local_pids=[],
+                        )
+                    ]
+                elif self.mode == "never_resolves":
+                    snap.cmd_vel_publishers = [
+                        PublisherEndpoint(
+                            node_full_name="/_NODE_NAMESPACE_UNKNOWN_/_NODE_NAME_UNKNOWN_",
+                            endpoint_gid="aa00112233445566",
+                            local_pids=[],
+                        )
+                    ]
+                elif self.mode == "multi_with_unresolved":
+                    snap.cmd_vel_publishers = [
+                        PublisherEndpoint(
+                            node_full_name="/keep_alive_zero",
+                            endpoint_gid="aa00112233445566",
+                            local_pids=[1234],
+                        ),
+                        PublisherEndpoint(
+                            node_full_name="/_NODE_NAMESPACE_UNKNOWN_/_NODE_NAME_UNKNOWN_",
+                            endpoint_gid="ff99887766554433",
+                            local_pids=[],
+                        ),
+                    ]
+                return snap
+
+        probe = _TransientUnresolvedProbe(runner)
+        mgr = self._make_mgr(runner, probe)
+
+        # 1. Transient _NODE_NAME_UNKNOWN_ on poll #1 resolves on poll #2 -> READY!
+        r1 = mgr.start(
+            "height_obstacle", livo_wait_s=0.02, elevation_wait_s=0.02, readiness_timeout_s=4.0
+        )
+        self.assertTrue(r1.ok, r1.message)
+        self.assertEqual(probe.readiness_polls, 2)
+        mgr.stop()
+
+        # 2. Unresolved endpoint that NEVER resolves MUST time out and roll back (NEVER READY)!
+        probe.mode = "never_resolves"
+        probe.readiness_polls = 0
+        r2 = mgr.start(
+            "height_obstacle", livo_wait_s=0.02, elevation_wait_s=0.02, readiness_timeout_s=3.0
+        )
+        self.assertFalse(r2.ok)
+        self.assertIn("身份暂未解析", r2.message)
+        mgr.stop()
+
+        # 3. 1 /keep_alive_zero + 1 _NODE_NAME_UNKNOWN_ MUST abort IMMEDIATELY on poll #1 (multi-pub gate never relaxed)!
+        probe.mode = "multi_with_unresolved"
+        probe.readiness_polls = 0
+        r3 = mgr.start(
+            "height_obstacle", livo_wait_s=0.02, elevation_wait_s=0.02, readiness_timeout_s=10.0
+        )
+        self.assertFalse(r3.ok)
+        self.assertEqual(probe.readiness_polls, 1)
+        self.assertIn("多个 /cmd_vel 发布端点", r3.message)
+        mgr.stop()
+
     def test_isolated_domain_no_chassis_real_tmux_cold_start_stop_and_bag_finalize(self) -> None:
         """End-to-end no-chassis cold start -> record -> stop-all -> detached bag verify on isolated TMUX_TMPDIR + ROS_DOMAIN_ID=94."""
         dds_xml = PROJECT_ROOT / "src/fishbot_navigation2/config/nav_sim_fastdds.xml"
@@ -1486,6 +1721,12 @@ class NavCtlUnitTest(unittest.TestCase):
                         if tok:
                             return CmdResult(0, f"true\t{tok}\n", "")
                         return CmdResult(0, "false\tstopped_elev:0\n", "")
+                    if sub == "start-exclusive":
+                        if "elevation_env" in self.docker_running:
+                            return CmdResult(34, "", "ALREADY_RUNNING_304: elevation_env")
+                        tok = "iso_cid_1:2026-12-10T23:00:00Z"
+                        self.docker_running["elevation_env"] = tok
+                        return CmdResult(0, f"{tok}\n", "")
                     if sub == "start":
                         self.docker_running["elevation_env"] = "iso_cid_1:2026-12-10T23:00:00Z"
                         return CmdResult(0, "elevation_env\n", "")

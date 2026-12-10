@@ -13,6 +13,7 @@ from .bag_recorder import BagRecorderManager
 from .bag_verifier import BagVerifier, format_report_text
 from .stack_manager import StackManager
 from .state_lock import LockBusyError, StateStore, utc_now_iso
+from .system_adapters import CommandRunner, DockerAdapter
 
 # Unified exit codes across CLI, desktop wrapper, and standalone verify_bag.py:
 #   0 -> Operation succeeded (or bag verification has zero FAIL columns and clean stop)
@@ -161,6 +162,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_nav_only.add_argument("--allow-unvalidated-2d", action="store_true")
     p_nav_only.add_argument("--adopt-legacy", action="store_true")
 
+    # Internal atomic Docker Engine API 204-vs-304 helper used by timing stack script
+    p_doc = sub.add_parser("_docker-start-exclusive")
+    p_doc.add_argument("container")
+    p_doc.add_argument("--socket", default=None)
+
     return parser
 
 
@@ -306,6 +312,15 @@ def main(argv: Optional[List[str]] = None) -> int:
             for line in res.details:
                 print(f"  - {line}")
             return EXIT_OK if res.ok else EXIT_FAILURE
+
+        if args.cmd == "_docker-start-exclusive":
+            adapter = DockerAdapter(CommandRunner(), socket_path=args.socket)
+            ok, tok, detail = adapter.start_container_exclusive(args.container)
+            if ok and tok:
+                print(f"MPPI_CREATED_ELEV_TOKEN={tok}")
+                return EXIT_OK
+            print(f"[ERROR] {detail}", file=sys.stderr)
+            return EXIT_FAILURE
 
     except LockBusyError as exc:
         if args.json:

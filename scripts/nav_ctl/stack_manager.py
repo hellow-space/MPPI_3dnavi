@@ -353,31 +353,18 @@ class StackManager:
             if not interruptible_sleep(livo_wait_s, should_abort):
                 return self._abort_interrupted_start("LIVO 等待期间收到停止请求", my_run_id)
 
-            # Stage 2: Elevation container (capture pre-start token; claim ONLY if docker start succeeds with new instance!)
+            # Stage 2: Elevation container (atomic Docker Engine API 204-vs-304 exclusive start!)
             if spec.requires_elevation_container:
                 if not self._begin_stage(
                     my_run_id, stage="elevation", started_elevation_container=True
                 ):
                     return self._abort_interrupted_start("认领高程图容器前已被停止打断", my_run_id)
                 try:
-                    pre_d_st, pre_d_tok, _ = self.docker.probe_container(ELEVATION_CONTAINER_NAME)
-                    elev_tok: Optional[str] = None
-                    if pre_d_st == TriState.PRESENT:
-                        d_res_ok = False
-                        d_err = f"容器 {ELEVATION_CONTAINER_NAME} 已被外部并发启动，拒绝接管"
-                    else:
-                        d_res = self.docker.start_container(ELEVATION_CONTAINER_NAME)
-                        d_res_ok = d_res.returncode == 0
-                        d_err = (d_res.stderr or d_res.stdout).strip()
-                        if d_res_ok:
-                            post_st, post_tok, _ = self.docker.probe_container(
-                                ELEVATION_CONTAINER_NAME
-                            )
-                            if post_st == TriState.PRESENT and post_tok and post_tok != pre_d_tok:
-                                elev_tok = post_tok
-                            else:
-                                d_res_ok = False
-                                d_err = f"容器启动后未观测到新实例 token (pre={pre_d_tok}, post={post_tok})"
+                    d_res_ok, elev_tok, d_err = self.docker.start_container_exclusive(
+                        ELEVATION_CONTAINER_NAME
+                    )
+                    if not d_res_ok:
+                        elev_tok = None
                     still_mine, handed_off, can_self_clean = self._finish_stage(
                         my_run_id,
                         elevation_container_token=elev_tok,
@@ -395,7 +382,7 @@ class StackManager:
                 if not d_res_ok or not elev_tok:
                     return self._rollback_failed_start(
                         my_run_id,
-                        f"高程图容器 {ELEVATION_CONTAINER_NAME} 启动失败: {d_err}",
+                        f"高程图容器 {ELEVATION_CONTAINER_NAME} 独占启动失败: {d_err}",
                     )
 
                 if os.environ.get("MPPI_NAV_CTL_HEADLESS") != "1":
@@ -1673,7 +1660,21 @@ class StackManager:
                     )
                     return False, [f"检测到多个同名 /keep_alive_zero 发布端点（破坏唯一性）：{dup}"], snap
 
-                if not snap.has_sole_expected_cmd_vel_publisher:
+                # NEVER relax multi-publisher gate even if one of the endpoints is still DDS-unresolved!
+                if snap.cmd_vel_endpoint_count > 1:
+                    multi = ", ".join(
+                        f"{p.node_full_name}[gid={p.endpoint_gid[:8] or '?'}]"
+                        for p in snap.cmd_vel_publishers
+                    )
+                    return False, [f"检测到多个 /cmd_vel 发布端点（拒绝放宽多发布者门禁）：{multi}"], snap
+
+                if snap.unresolved_cmd_vel_publishers:
+                    unres = ", ".join(
+                        f"{p.node_full_name}[gid={p.endpoint_gid[:8] or '?'}]"
+                        for p in snap.unresolved_cmd_vel_publishers
+                    )
+                    issues.append(f"/cmd_vel 唯一端点身份暂未解析，有界复核中：{unres}")
+                elif not snap.has_sole_expected_cmd_vel_publisher:
                     issues.append(
                         f"/cmd_vel 唯一发布者未就绪（当前端点数={snap.cmd_vel_endpoint_count}）"
                     )
