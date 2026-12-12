@@ -2643,7 +2643,11 @@ class NavCtlUnitTest(unittest.TestCase):
         self.assertTrue(r_new2.ok, r_new2.message)
         self.assertTrue(mgr.stop().ok)
 
-        # --- Subtest 3: Persistent ENOSPC during stop + recovery via start(clear_fault=True) advances stop_epoch ---
+        # --- Subtest 3: Persistent ENOSPC during stop + failed clear_fault attempt (still ENOSPC) ---
+        # Exact Codex counterexample:
+        #   old start paused at preflight -> stop fails ENOSPC (latch=True) -> start(clear_fault=True)
+        #   ALSO hits ENOSPC -> latch MUST remain True -> storage recovers -> release old start directly
+        #   (NO intermediate stop!) -> MUST be rejected with 0 resources!
         entered_pre3 = threading.Event()
         release_pre3 = threading.Event()
 
@@ -2671,14 +2675,58 @@ class NavCtlUnitTest(unittest.TestCase):
         self.store.save = _always_enospc  # type: ignore[method-assign]
         try:
             res_stop_enospc = mgr.stop()
+            self.assertFalse(res_stop_enospc.ok)
+            self.assertEqual(res_stop_enospc.code, "STOP_COMPLETED_WITH_FAULT")
+            self.assertTrue(self.store.has_fault_latch())
+
+            # Attempt --clear-fault start WHILE disk is STILL full -> raises ENOSPC, MUST NOT clear fault_latch!
+            mgr._detect_live_conflicts = orig_detect  # type: ignore[method-assign]
+            with self.assertRaises(OSError):
+                mgr.start(
+                    "height_obstacle",
+                    clear_fault=True,
+                    livo_wait_s=0.0,
+                    elevation_wait_s=0.0,
+                    readiness_timeout_s=3.0,
+                )
+            self.assertTrue(
+                self.store.has_fault_latch(),
+                "Failed clear_fault=True start cleared fault_latch before persisting new stop_epoch!",
+            )
         finally:
             self.store.save = orig_save  # type: ignore[method-assign]
 
-        self.assertFalse(res_stop_enospc.ok)
-        self.assertEqual(res_stop_enospc.code, "STOP_COMPLETED_WITH_FAULT")
-        self.assertTrue(self.store.has_fault_latch())
+        # Storage recovers -> release old pre-fault start DIRECTLY (NO intermediate stop!) -> MUST be blocked with 0 resources!
+        release_pre3.set()
+        th3.join(timeout=5.0)
+        self.assertFalse(stale_out3["res"].ok)
+        self.assertIn(stale_out3["res"].code, ("FAULT_LATCHED", "INTERRUPTED_BY_STOP"))
+        self.assertEqual(runner.tmux_sessions, {})
+        self.assertEqual(runner.docker_running, {})
 
-        # Storage recovers -> explicit recovery via start(clear_fault=True) advances stop_epoch!
+        # Now explicit recovery via start(clear_fault=True) with healthy disk advances stop_epoch & succeeds;
+        # a concurrent pre-fault ticket released directly (NO intermediate stop) is ALSO rejected!
+        entered_pre4 = threading.Event()
+        release_pre4 = threading.Event()
+
+        def _gated_detect4():
+            # Simulate preflight already succeeded BEFORE r_cf started, then paused right before short_lock!
+            res_empty = orig_detect()
+            entered_pre4.set()
+            release_pre4.wait(timeout=5.0)
+            return res_empty
+
+        mgr._detect_live_conflicts = _gated_detect4  # type: ignore[method-assign]
+        stale_out4: Dict[str, Any] = {}
+        th4 = threading.Thread(
+            target=lambda: stale_out4.setdefault(
+                "res",
+                mgr.start("height_obstacle", livo_wait_s=0.0, elevation_wait_s=0.0, readiness_timeout_s=3.0),
+            )
+        )
+        th4.start()
+        self.assertTrue(entered_pre4.wait(timeout=3.0))
+
         mgr._detect_live_conflicts = orig_detect  # type: ignore[method-assign]
         r_cf = mgr.start(
             "height_obstacle",
@@ -2689,15 +2737,13 @@ class NavCtlUnitTest(unittest.TestCase):
         )
         self.assertTrue(r_cf.ok, r_cf.message)
         self.assertGreater(self.store.load().stop_epoch, ep_pre3)
-        self.assertTrue(mgr.stop().ok)
 
-        # Now release pre-fault stale start -> MUST STILL be rejected (ticket_epoch == ep_pre3 < current stop_epoch)!
-        release_pre3.set()
-        th3.join(timeout=5.0)
-        self.assertFalse(stale_out3["res"].ok)
-        self.assertEqual(stale_out3["res"].code, "INTERRUPTED_BY_STOP")
-        self.assertEqual(runner.tmux_sessions, {})
-        self.assertEqual(runner.docker_running, {})
+        # Release stale pre-fault start directly (no intermediate stop) -> rejected by epoch mismatch!
+        release_pre4.set()
+        th4.join(timeout=5.0)
+        self.assertFalse(stale_out4["res"].ok)
+        self.assertEqual(stale_out4["res"].code, "INTERRUPTED_BY_STOP")
+        self.assertTrue(mgr.stop().ok)
 
     def test_isolated_domain_lifecycle_deactivate_already_inactive_and_autostart_race(self) -> None:
         """Real ROS 2 test (ROS_DOMAIN_ID=95): terminal finalized seal, late activation INSIDE zero-vel window, and unsealed mid-start separation!"""

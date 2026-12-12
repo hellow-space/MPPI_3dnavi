@@ -271,13 +271,12 @@ class StackManager:
                     f"上一次运行存在未清除故障（{cur.fault_reason or '状态写盘或停控故障标记'}）。"
                     "请先运行一次「一键停止」确认环境干净（或传 --clear-fault）后再启动。",
                 )
-            # When explicitly recovering from a FAULT latch, advance stop_epoch FIRST so no pre-fault
-            # stale start ticket can ever resurrect after the fault latch is cleared!
+            # When explicitly recovering from a FAULT latch, advance stop_epoch AND durably persist
+            # the new state BEFORE clearing fault_latch / stop_request so a failing save (e.g. ENOSPC)
+            # NEVER removes the fault latch guarding against pre-fault stale start tickets!
             if was_faulted and clear_fault:
                 cur.stop_epoch = int(cur.stop_epoch) + 1
                 expected_stop_epoch = cur.stop_epoch
-            self.store.clear_stop_request()
-            self.store.clear_fault_latch()
             my_run_id = uuid.uuid4().hex
             my_gen = cur.generation + 1
             state = RuntimeState(
@@ -300,6 +299,8 @@ class StackManager:
                 owned=OwnedResources(),
             )
             self.store.save(state)
+            self.store.clear_stop_request()
+            self.store.clear_fault_latch()
 
         def should_abort() -> bool:
             if self.store.is_stop_requested():
@@ -1161,11 +1162,8 @@ class StackManager:
                     "FAULT_LATCHED",
                     f"存在未清除故障或残留认领资源（{cur.fault_reason or '故障锁存'}），请先执行 ./scripts/nav_ctl.sh stop。",
                 )
-            self.store.clear_stop_request()
-            self.store.clear_fault_latch()
             my_run_id = uuid.uuid4().hex
             my_gen = cur.generation + 1
-            _mark_inflight_active(my_run_id)
             state = RuntimeState(
                 phase="STARTING",
                 generation=my_gen,
@@ -1186,6 +1184,9 @@ class StackManager:
                 owned=OwnedResources(nav_tmux_session=nav_session),
             )
             self.store.save(state)
+            _mark_inflight_active(my_run_id)
+            self.store.clear_stop_request()
+            self.store.clear_fault_latch()
 
         def should_abort() -> bool:
             if self.store.is_stop_requested():
