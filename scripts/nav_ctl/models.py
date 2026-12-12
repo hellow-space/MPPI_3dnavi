@@ -119,6 +119,7 @@ class RuntimeState:
 
     phase: str = "IDLE"  # IDLE | STARTING | READY | STOPPING | FAULT
     generation: int = 0
+    stop_epoch: int = 0  # Monotonic stop counter; invalidates any pre-stop start tickets even after IDLE
     run_id: Optional[str] = None
     in_flight_stage: Optional[str] = None  # e.g. "livo" | "elevation" | "nav"
     in_flight_run_id: Optional[str] = None
@@ -180,11 +181,15 @@ class RecorderLease:
 
 @dataclass
 class StopSafetyOutcome:
-    deactivate_status: str  # "deactivated" | "already_inactive" | "partial" | "skipped" | "error"
+    deactivate_status: str  # "deactivated" | "finalized_sealed" | "already_inactive_sealed" | "unsealed_mid_start" | "late_activation_unsealed" | "partial" | "skipped" | "error"
     cancel_status: str  # "accepted" | "no_active_goal" | "rejected" | "service_missing" | "timeout" | "skipped" | "error"
     zero_cmd_observed: bool
     zero_cmd_duration_s: float
     sole_publisher_verified: bool = False
+    lifecycle_manager_paused: bool = False
+    late_activation_detected: bool = False
+    stop_control_verified: bool = False
+    process_teardown_ok: Optional[bool] = None
     chassis_stop_status: str = "unconfirmed_no_wheel_feedback"
     notes: List[str] = field(default_factory=list)
 

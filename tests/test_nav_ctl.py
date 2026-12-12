@@ -2101,6 +2101,29 @@ class NavCtlUnitTest(unittest.TestCase):
             (desk / old_name).write_text("[Desktop Entry]\nName=old\n", encoding="utf-8")
 
         installer = PROJECT_ROOT / "scripts" / "install_desktop_shortcuts.sh"
+        # P2-1 Regression: if new panel launcher is missing/invalid, installer MUST fail WITHOUT deleting legacy stop icon!
+        broken_root = self.tmp_path / "broken_proj"
+        broken_root.mkdir()
+        res_fail = subprocess.run(
+            [
+                "/bin/bash",
+                str(installer),
+                "--desktop-dir",
+                str(desk),
+                "--project-root",
+                str(broken_root),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(res_fail.returncode, 0)
+        self.assertTrue(
+            (desk / "03-stop-all-navigation.desktop").is_file(),
+            "Installer deleted legacy stop shortcut even though new panel installation failed!",
+        )
+        self.assertEqual(len(list(desk.glob("*.desktop"))), 6)
+
         res = subprocess.run(
             ["/bin/bash", str(installer), "--desktop-dir", str(desk)],
             capture_output=True,
@@ -2218,33 +2241,240 @@ class NavCtlUnitTest(unittest.TestCase):
         # 2. Priority stop runs immediately even while slow record_stop is blocked waiting on recorder SIGINT!
         r_ok = mgr.start("height_obstacle", livo_wait_s=0.02, elevation_wait_s=0.02)
         self.assertTrue(r_ok.ok)
-        rec = mgr.recorder_mgr.start_recording(tag="slow_rec_panel", skip_live_preflight=True)
-        self.assertTrue(rec.ok)
+        rec_res = mgr.recorder_mgr.start_recording(tag="slow_rec_panel", skip_live_preflight=True)
+        self.assertTrue(rec_res.ok)
+        rec_bag_dir = Path(rec_res.bag_dir)
         runner.ignore_recorder_sigint = True
 
         # Start slow record_stop (blocks in recorder thread)
         self.assertTrue(ctrl.trigger_record_stop())
         time.sleep(0.15)
-        # Fire priority stop_all -> MUST complete immediately without waiting for slow record_stop!
+        # Fire priority stop_all -> MUST complete immediately without waiting for slow record_stop,
+        # AND emit `bag_report_pending` clearing stale verdicts + watch detached report!
         t0 = time.monotonic()
         self.assertTrue(ctrl.trigger_stop())
         stop_done = None
+        saw_pending = None
         while time.monotonic() - t0 < 3.0 and stop_done is None:
             try:
                 kind, payload = ctrl.events.get(timeout=0.05)
-                if kind == "action_done" and payload.get("action") == "stop":
+                if kind == "bag_report_pending":
+                    saw_pending = payload
+                elif kind == "action_done" and payload.get("action") == "stop":
                     stop_done = payload
             except Exception:
                 pass
         self.assertIsNotNone(stop_done, "Priority stop was blocked by slow record_stop!")
         self.assertTrue(stop_done["ok"])
+        self.assertIsNotNone(saw_pending, "Panel did not clear stale previous bag verdict to pending!")
+        self.assertIn("bag_check_report.json", saw_pending["report_path"])
         self.assertEqual(runner.docker_running, {})
         self.assertNotIn("mppi_nav_height_obstacle", runner.tmux_sessions)
+
+        # Simulate detached _finalize-bag-bg writing bag_check_report.json -> watcher MUST emit bag_report!
+        rec_bag_dir.mkdir(parents=True, exist_ok=True)
+        (rec_bag_dir / "bag_check_report.json").write_text(
+            json.dumps(
+                {
+                    "bag_dir": str(rec_bag_dir),
+                    "checked_at": "2026-12-12T20:15:00+08:00",
+                    "profile": "elevation",
+                    "activity_mode": "static_idle",
+                    "manifest_summary": {},
+                    "file_integrity": {"verdict": "PASS", "summary": "ok", "items": [], "metrics": {}},
+                    "data_analyzability": {"verdict": "WARN", "summary": "warn", "items": [], "metrics": {}},
+                    "anomaly_scan": {"verdict": "INDETERMINATE", "summary": "ind", "items": [], "metrics": {}},
+                }
+            ),
+            encoding="utf-8",
+        )
+        watched_report = None
+        deadline_w = time.monotonic() + 3.0
+        while time.monotonic() < deadline_w and watched_report is None:
+            try:
+                kind, payload = ctrl.events.get(timeout=0.1)
+                if kind == "bag_report":
+                    watched_report = payload
+            except Exception:
+                pass
+        self.assertIsNotNone(watched_report, "Panel detached bag watcher failed to surface report!")
+        self.assertEqual(watched_report.file_integrity.verdict, "PASS")
+        self.assertEqual(watched_report.anomaly_scan.verdict, "INDETERMINATE")
+
         runner.ignore_recorder_sigint = False
         runner.tmux_sessions.pop("mppi_bag_record", None)
 
+    def test_preflight_barrier_and_unscheduled_panel_start_invalidated_by_stop(self) -> None:
+        """P1-1 Regression: stop() completing during start preflight OR before UI start thread runs invalidates stale start."""
+        runner = FakeSystemRunner()
+        probe = FakeRosProbe(runner)
+        rec = BagRecorderManager(PROJECT_ROOT, self.store, runner=runner, ros_probe=probe, min_free_gb=0.1)
+        mgr = StackManager(
+            PROJECT_ROOT,
+            self.store,
+            runner=runner,
+            ros_probe=probe,
+            recorder_mgr=rec,
+            livo_dir=self.livo_dir,
+            nav_stop_grace_s=0.15,
+            livo_stop_grace_s=0.15,
+            livo_pane_stagger_s=0.0,
+        )
+
+        # Case A: Pause StackManager.start() right BEFORE _detect_live_conflicts -> STOP completes IDLE -> release START!
+        entered_preflight = threading.Event()
+        release_preflight = threading.Event()
+        orig_detect = mgr._detect_live_conflicts
+
+        def _gated_detect() -> tuple[str, List[str]]:
+            entered_preflight.set()
+            release_preflight.wait(timeout=5.0)
+            return orig_detect()
+
+        mgr._detect_live_conflicts = _gated_detect  # type: ignore[method-assign]
+        stale_out: Dict[str, Any] = {}
+        th = threading.Thread(
+            target=lambda: stale_out.setdefault(
+                "res",
+                mgr.start("height_obstacle", livo_wait_s=0.0, elevation_wait_s=0.0, readiness_timeout_s=3.0),
+            )
+        )
+        th.start()
+        self.assertTrue(entered_preflight.wait(timeout=3.0))
+
+        res_stop = mgr.stop()
+        self.assertTrue(res_stop.ok, res_stop.message)
+        self.assertEqual(self.store.load().phase, "IDLE")
+
+        release_preflight.set()
+        th.join(timeout=5.0)
+        self.assertFalse(th.is_alive())
+        self.assertFalse(stale_out["res"].ok)
+        self.assertEqual(stale_out["res"].code, "INTERRUPTED_BY_STOP")
+        self.assertEqual(self.store.load().phase, "IDLE")
+        self.assertEqual(runner.tmux_sessions, {})
+        self.assertEqual(runner.docker_running, {})
+
+        # Restore normal preflight: a NEW explicit start after STOPPED MUST succeed!
+        mgr._detect_live_conflicts = orig_detect  # type: ignore[method-assign]
+        res_new = mgr.start("height_obstacle", livo_wait_s=0.0, elevation_wait_s=0.0, readiness_timeout_s=3.0)
+        self.assertTrue(res_new.ok, res_new.message)
+        self.assertEqual(self.store.load().phase, "READY")
+        self.assertTrue(mgr.stop().ok)
+
+        # Case B: Same preflight barrier on start_nav_session_only("draw")!
+        entered_nav_pre = threading.Event()
+        release_nav_pre = threading.Event()
+        orig_list_tmux = mgr.tmux.list_sessions_tristate
+
+        def _gated_list_tmux():
+            entered_nav_pre.set()
+            release_nav_pre.wait(timeout=5.0)
+            return orig_list_tmux()
+
+        mgr.tmux.list_sessions_tristate = _gated_list_tmux  # type: ignore[method-assign]
+        nav_stale: Dict[str, Any] = {}
+        th_nav = threading.Thread(
+            target=lambda: nav_stale.setdefault(
+                "res", mgr.start_nav_session_only("draw", readiness_timeout_s=3.0)
+            )
+        )
+        th_nav.start()
+        self.assertTrue(entered_nav_pre.wait(timeout=3.0))
+
+        # Restore tmux list before stop runs so stop doesn't hit the barrier itself
+        mgr.tmux.list_sessions_tristate = orig_list_tmux  # type: ignore[method-assign]
+        res_stop2 = mgr.stop()
+        self.assertTrue(res_stop2.ok, res_stop2.message)
+        self.assertEqual(self.store.load().phase, "IDLE")
+
+        release_nav_pre.set()
+        th_nav.join(timeout=5.0)
+        self.assertFalse(nav_stale["res"].ok)
+        self.assertEqual(nav_stale["res"].code, "INTERRUPTED_BY_STOP")
+        self.assertEqual(runner.tmux_sessions, {})
+
+        # New explicit start_nav_session_only("draw") MUST succeed after STOPPED!
+        res_draw_new = mgr.start_nav_session_only("draw", readiness_timeout_s=3.0)
+        self.assertTrue(res_draw_new.ok, res_draw_new.message)
+        self.assertTrue(mgr.stop().ok)
+
+        # Case C: PanelController unscheduled start thread window (start thread pauses BEFORE calling mgr.start!)
+        from nav_ctl.panel_ui import PanelController
+
+        ctrl = PanelController(
+            PROJECT_ROOT,
+            self.store,
+            stack_mgr=mgr,
+            recorder_mgr=rec,
+            livo_wait_s=0.0,
+            elevation_wait_s=0.0,
+            readiness_timeout_s=3.0,
+        )
+        entered_ui_worker = threading.Event()
+        release_ui_worker = threading.Event()
+        orig_start = mgr.start
+
+        def _delayed_start(*args, **kwargs):
+            entered_ui_worker.set()
+            release_ui_worker.wait(timeout=5.0)
+            return orig_start(*args, **kwargs)
+
+        mgr.start = _delayed_start  # type: ignore[method-assign]
+        self.assertTrue(ctrl.trigger_start("height_obstacle"))
+        self.assertTrue(entered_ui_worker.wait(timeout=3.0))
+
+        # Click STOP -> bump_stop_epoch runs synchronously -> stop completes IDLE!
+        ctrl.trigger_stop()
+        stop_ev = None
+        dl = time.monotonic() + 4.0
+        while time.monotonic() < dl and stop_ev is None:
+            try:
+                k, p = ctrl.events.get(timeout=0.05)
+                if k == "action_done" and p.get("action") == "stop":
+                    stop_ev = p
+            except Exception:
+                pass
+        self.assertIsNotNone(stop_ev)
+        self.assertTrue(stop_ev["ok"])
+        self.assertEqual(self.store.load().phase, "IDLE")
+
+        # Now release delayed UI start thread -> MUST see stale ticket_epoch and abort with 0 resources!
+        release_ui_worker.set()
+        start_ev = None
+        dl2 = time.monotonic() + 4.0
+        while time.monotonic() < dl2 and start_ev is None:
+            try:
+                k, p = ctrl.events.get(timeout=0.05)
+                if k == "action_done" and p.get("action") == "start":
+                    start_ev = p
+            except Exception:
+                pass
+        self.assertIsNotNone(start_ev)
+        self.assertFalse(start_ev["ok"])
+        self.assertEqual(start_ev["code"], "INTERRUPTED_BY_STOP")
+        self.assertEqual(runner.tmux_sessions, {})
+        self.assertEqual(runner.docker_running, {})
+        self.assertEqual(self.store.load().phase, "IDLE")
+
+        # Restore mgr.start -> fresh UI start after STOPPED MUST succeed!
+        mgr.start = orig_start  # type: ignore[method-assign]
+        self.assertTrue(ctrl.trigger_start("height_obstacle"))
+        start_ev2 = None
+        dl3 = time.monotonic() + 4.0
+        while time.monotonic() < dl3 and start_ev2 is None:
+            try:
+                k, p = ctrl.events.get(timeout=0.05)
+                if k == "action_done" and p.get("action") == "start":
+                    start_ev2 = p
+            except Exception:
+                pass
+        self.assertIsNotNone(start_ev2)
+        self.assertTrue(start_ev2["ok"])
+        self.assertEqual(self.store.load().phase, "READY")
+
     def test_isolated_domain_lifecycle_deactivate_already_inactive_and_autostart_race(self) -> None:
-        """Real ROS 2 test (ROS_DOMAIN_ID=95): GetState-verified already_inactive AND catching autostart inactive->active race!"""
+        """Real ROS 2 test (ROS_DOMAIN_ID=95): terminal finalized seal, late activation INSIDE zero-vel window, and unsealed mid-start separation!"""
         env = os.environ.copy()
         env["ROS_DOMAIN_ID"] = "95"
         env["ROS_LOCALHOST_ONLY"] = "0"
@@ -2252,25 +2482,51 @@ class NavCtlUnitTest(unittest.TestCase):
         env.pop("SKIP_DEFAULT_XML", None)
         env.pop("FASTRTPS_DEFAULT_PROFILES_FILE", None)
 
-        # Case A: Both bt_navigator & controller_server stay stably unconfigured (mid-startup interrupt scenario!)
         lc_script = self.tmp_path / "lc_race_nodes.py"
         lc_script.write_text(
             "import sys, threading, time\n"
             "import rclpy\n"
             "from rclpy.executors import MultiThreadedExecutor\n"
             "from rclpy.lifecycle import LifecycleNode\n"
+            "from rclpy.node import Node\n"
+            "from lifecycle_msgs.msg import State, Transition\n"
+            "from lifecycle_msgs.srv import ChangeState, GetState\n"
             "mode = sys.argv[1]\n"
             "rclpy.init()\n"
             "exec_ = MultiThreadedExecutor()\n"
-            "nodes = [LifecycleNode('bt_navigator'), LifecycleNode('controller_server')]\n"
-            "if mode == 'autostart_race':\n"
-            "    for nd in nodes:\n"
-            "        nd.trigger_configure()\n"
-            "    def _delayed_activate():\n"
-            "        time.sleep(1.1)\n"
-            "        for nd in nodes:\n"
-            "            nd.trigger_activate()\n"
-            "    threading.Thread(target=_delayed_activate, daemon=True).start()\n"
+            "nodes = []\n"
+            "if mode == 'unconfigured':\n"
+            "    nodes = [LifecycleNode('bt_navigator'), LifecycleNode('controller_server')]\n"
+            "elif mode in ('late_zero_window_activate', 'unsealed_refuse_shutdown'):\n"
+            "    class StubLC(Node):\n"
+            "        def __init__(self, name):\n"
+            "            super().__init__(name)\n"
+            "            self.state_id = State.PRIMARY_STATE_INACTIVE\n"
+            "            self.state_label = 'inactive'\n"
+            "            self.get_calls = 0\n"
+            "            self.deact_calls = 0\n"
+            "            self.create_service(GetState, f'/{name}/get_state', self._on_get)\n"
+            "            self.create_service(ChangeState, f'/{name}/change_state', self._on_chg)\n"
+            "        def _on_get(self, req, resp):\n"
+            "            self.get_calls += 1\n"
+            "            # In late_zero_window_activate, stay inactive through pre-window polls (1..2),\n"
+            "            # then flip ACTIVE during the zero-velocity observation window!\n"
+            "            if mode == 'late_zero_window_activate' and self.get_calls == 3:\n"
+            "                self.state_id = State.PRIMARY_STATE_ACTIVE\n"
+            "                self.state_label = 'active'\n"
+            "            resp.current_state.id = self.state_id\n"
+            "            resp.current_state.label = self.state_label\n"
+            "            return resp\n"
+            "        def _on_chg(self, req, resp):\n"
+            "            tid = req.transition.id\n"
+            "            if tid == Transition.TRANSITION_DEACTIVATE and self.state_label == 'active':\n"
+            "                self.deact_calls += 1\n"
+            "                resp.success = False\n"
+            "                return resp\n"
+            "            # Refuse SHUTDOWN so node is NOT terminally finalized (unpaused autostart gap!)\n"
+            "            resp.success = False\n"
+            "            return resp\n"
+            "    nodes = [StubLC('bt_navigator'), StubLC('controller_server')]\n"
             "for nd in nodes:\n"
             "    exec_.add_node(nd)\n"
             "try:\n"
@@ -2287,7 +2543,7 @@ class NavCtlUnitTest(unittest.TestCase):
         keep_zero_py = PROJECT_ROOT / "src/fishbot_navigation2/nodes/keep_zero.py"
         probe = RosProbe(PROJECT_ROOT, ros_domain_id="95", rmw_implementation="rmw_cyclonedds_cpp")
 
-        # Subtest A: stable unconfigured -> already_inactive (NO false deactivate=error!)
+        # Subtest A: real LifecycleNodes in unconfigured -> sealed irreversibly to terminal `finalized`!
         p_kz = subprocess.Popen(
             ["python3", str(keep_zero_py)], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
         )
@@ -2306,9 +2562,12 @@ class NavCtlUnitTest(unittest.TestCase):
                 zero_hold_s=0.35,
                 observe_timeout_s=2.0,
             )
-            self.assertEqual(out_a.deactivate_status, "already_inactive", out_a.notes)
+            self.assertEqual(out_a.deactivate_status, "finalized_sealed", out_a.notes)
             self.assertTrue(out_a.zero_cmd_observed, out_a.notes)
             self.assertTrue(out_a.sole_publisher_verified, out_a.notes)
+            snap_a = probe.snapshot(sample_topics=(), check_lifecycle=True)
+            self.assertEqual(snap_a.lifecycle_states.get("bt_navigator"), "finalized")
+            self.assertEqual(snap_a.lifecycle_states.get("controller_server"), "finalized")
         finally:
             for p in (p_lc, p_kz):
                 p.terminate()
@@ -2317,31 +2576,29 @@ class NavCtlUnitTest(unittest.TestCase):
                 except subprocess.TimeoutExpired:
                     p.kill()
 
-        # Subtest B: autostart race (starts inactive, activates ~1.1s later right during GetState re-check!)
-        # Probe MUST catch activation, send DEACTIVATE, verify inactive, and return deactivate_status == 'deactivated'!
+        # Subtest B (Codex P1-2 Counterexample #1): nodes flip ACTIVE during zero-velocity observation window!
+        # Probe MUST detect late_activation, NEVER claim already_inactive/deactivated, and reject zero_cmd_observed!
         p_kz2 = subprocess.Popen(
             ["python3", str(keep_zero_py)], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
         )
         p_lc2 = subprocess.Popen(
-            ["python3", str(lc_script), "autostart_race"],
+            ["python3", str(lc_script), "late_zero_window_activate"],
             env=env,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
         try:
-            time.sleep(0.55)
+            time.sleep(0.9)
             out_b = probe.cancel_deactivate_and_observe_zero_cmd_vel(
                 expect_nav_services=False,
                 deactivate_lifecycle=True,
                 cancel_timeout_s=0.4,
                 zero_hold_s=0.35,
-                observe_timeout_s=2.0,
+                observe_timeout_s=1.2,
             )
-            self.assertIn(out_b.deactivate_status, ("deactivated", "already_inactive"), out_b.notes)
-            # Re-verify final states on ROS graph: BOTH nodes MUST be non-active after stop probe returns!
-            snap_after = probe.snapshot(sample_topics=(), check_lifecycle=True)
-            self.assertNotEqual(snap_after.lifecycle_states.get("bt_navigator"), "active")
-            self.assertNotEqual(snap_after.lifecycle_states.get("controller_server"), "active")
+            self.assertTrue(out_b.late_activation_detected, out_b.notes)
+            self.assertEqual(out_b.deactivate_status, "late_activation_unsealed", out_b.notes)
+            self.assertFalse(out_b.zero_cmd_observed, out_b.notes)
         finally:
             for p in (p_lc2, p_kz2):
                 p.terminate()
@@ -2349,6 +2606,67 @@ class NavCtlUnitTest(unittest.TestCase):
                     p.wait(timeout=3.0)
                 except subprocess.TimeoutExpired:
                     p.kill()
+
+        # Subtest C (Codex P1-2 Counterexample #2): unpaused inactive nodes refusing SHUTDOWN (gap before teardown)
+        # MUST return `unsealed_mid_start`, AND StackManager.stop() MUST immediately tear down verified instances
+        # while explicitly separating process_teardown_ok=True from stop_control_verified=False!
+        p_kz3 = subprocess.Popen(
+            ["python3", str(keep_zero_py)], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+        )
+        p_lc3 = subprocess.Popen(
+            ["python3", str(lc_script), "unsealed_refuse_shutdown"],
+            env=env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        try:
+            time.sleep(0.9)
+            out_c = probe.cancel_deactivate_and_observe_zero_cmd_vel(
+                expect_nav_services=False,
+                deactivate_lifecycle=True,
+                cancel_timeout_s=0.4,
+                zero_hold_s=0.35,
+                observe_timeout_s=1.2,
+            )
+            self.assertEqual(out_c.deactivate_status, "unsealed_mid_start", out_c.notes)
+        finally:
+            for p in (p_lc3, p_kz3):
+                p.terminate()
+                try:
+                    p.wait(timeout=3.0)
+                except subprocess.TimeoutExpired:
+                    p.kill()
+
+        # Verify StackManager.stop() converges teardown immediately & separates process exit vs unverified stop control!
+        runner = FakeSystemRunner()
+        fake_probe = FakeRosProbe(runner)
+        rec = BagRecorderManager(PROJECT_ROOT, self.store, runner=runner, ros_probe=fake_probe, min_free_gb=0.1)
+        mgr = StackManager(
+            PROJECT_ROOT,
+            self.store,
+            runner=runner,
+            ros_probe=fake_probe,
+            recorder_mgr=rec,
+            livo_dir=self.livo_dir,
+            nav_stop_grace_s=0.15,
+            livo_stop_grace_s=0.15,
+            livo_pane_stagger_s=0.0,
+        )
+        self.assertTrue(
+            mgr.start("height_obstacle", livo_wait_s=0.0, elevation_wait_s=0.0, readiness_timeout_s=3.0).ok
+        )
+        fake_probe.deactivate_status = "unsealed_mid_start"
+        res_unsealed = mgr.stop()
+        self.assertFalse(res_unsealed.ok)
+        self.assertEqual(res_unsealed.code, "STOP_COMPLETED_WITH_FAULT")
+        self.assertIsNotNone(res_unsealed.stop_safety)
+        self.assertTrue(res_unsealed.stop_safety.process_teardown_ok)
+        self.assertFalse(res_unsealed.stop_safety.stop_control_verified)
+        self.assertEqual(runner.tmux_sessions, {})
+        self.assertEqual(runner.docker_running, {})
+        joined = "\n".join(res_unsealed.details)
+        self.assertIn("[停机结果-进程退出] 已退出", joined)
+        self.assertIn("[停机结果-停控核实] 停控未核实", joined)
 
     def test_isolated_domain_live_ros2_sole_vs_duplicate_keep_zero(self) -> None:
         """Live ROS 2 integration test on isolated ROS_DOMAIN_ID=93: sole GID vs duplicate /keep_alive_zero GIDs & service_missing."""

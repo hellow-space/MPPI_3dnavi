@@ -198,6 +198,34 @@ class StateStore:
     def is_stop_requested(self) -> bool:
         return self.stop_flag_path.exists()
 
+    def capture_start_ticket(self) -> tuple[bool, int, str]:
+        """Atomically capture current monotonic stop_epoch before preflight so any concurrent stop invalidates this start."""
+        with self.short_lock():
+            cur = self.load()
+            if self.is_stop_requested() or cur.phase == "STOPPING":
+                return (
+                    False,
+                    cur.stop_epoch,
+                    "当前正在执行或已收到「一键停止」请求，拒绝提交新启动。",
+                )
+            return True, cur.stop_epoch, ""
+
+    def bump_stop_epoch(self, reason: str = "user_stop") -> int:
+        """Immediately raise stop flag AND atomically increment monotonic stop_epoch under short_lock().
+
+        Best-effort under ENOSPC/OSError: never blocks or raises during emergency stop!
+        """
+        self.request_stop(reason)
+        try:
+            with self.short_lock():
+                cur = self.load()
+                cur.stop_epoch = int(cur.stop_epoch) + 1
+                self.save(cur)
+                return cur.stop_epoch
+        except OSError as exc:
+            self.mark_fault_latch(f"stop_epoch_bump_failed:{exc}")
+            return -1
+
     def mark_fault_latch(self, reason: str = "state_write_failed") -> None:
         """Zero-byte fallback fault marker that survives ENOSPC when JSON state cannot be written."""
         try:

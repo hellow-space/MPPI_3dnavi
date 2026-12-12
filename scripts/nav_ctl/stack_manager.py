@@ -157,6 +157,7 @@ class StackManager:
         elevation_wait_s: float = 5.0,
         readiness_timeout_s: float = 60.0,
         progress_cb: Optional[Callable[[str], None]] = None,
+        expected_stop_epoch: Optional[int] = None,
     ) -> StackActionResult:
         def _emit(msg: str) -> None:
             if progress_cb is not None:
@@ -202,6 +203,26 @@ class StackManager:
         if dry_run:
             return self._preview_start(spec, livo_mode=livo_mode, livo_build_id=livo_build_id)
 
+        # Capture or verify monotonic stop_epoch ticket BEFORE preflight conflict checks so any
+        # concurrent `stop()` (even one that already converged to IDLE!) permanently invalidates this start!
+        if expected_stop_epoch is None:
+            ok_ticket, expected_stop_epoch, ticket_msg = self.store.capture_start_ticket()
+            if not ok_ticket:
+                return StackActionResult(False, "INTERRUPTED_BY_STOP", ticket_msg)
+        else:
+            with self.store.short_lock():
+                pre_cur = self.store.load()
+                if (
+                    self.store.is_stop_requested()
+                    or pre_cur.phase == "STOPPING"
+                    or pre_cur.stop_epoch != expected_stop_epoch
+                ):
+                    return StackActionResult(
+                        False,
+                        "INTERRUPTED_BY_STOP",
+                        "启动请求在预检前已被「一键停止」取消（stop_epoch 已递增），未触碰任何资源。",
+                    )
+
         # Strict tri-state conflict & probe check BEFORE taking transition lock
         conflict_code, live_conflicts = self._detect_live_conflicts()
         if live_conflicts:
@@ -216,6 +237,12 @@ class StackManager:
 
         with self.store.short_lock():
             cur = self.store.load()
+            if self.store.is_stop_requested() or cur.stop_epoch != expected_stop_epoch:
+                return StackActionResult(
+                    False,
+                    "INTERRUPTED_BY_STOP",
+                    "启动请求在预检阶段已被「一键停止」取消（stop_epoch 已递增），未触碰任何资源。",
+                )
             if cur.in_flight_stage and _is_inflight_owner_alive(
                 cur.in_flight_run_id, cur.in_flight_owner_pid
             ):
@@ -250,6 +277,7 @@ class StackManager:
             state = RuntimeState(
                 phase="STARTING",
                 generation=my_gen,
+                stop_epoch=cur.stop_epoch,
                 run_id=my_run_id,
                 in_flight_stage=None,
                 in_flight_run_id=None,
@@ -271,7 +299,11 @@ class StackManager:
             if self.store.is_stop_requested():
                 return True
             cur_st = self.store.load()
-            return cur_st.run_id != my_run_id or cur_st.phase in ("STOPPING", "IDLE")
+            return (
+                cur_st.stop_epoch != expected_stop_epoch
+                or cur_st.run_id != my_run_id
+                or cur_st.phase in ("STOPPING", "IDLE")
+            )
 
         self.tmux.set_global_env("ROS_DOMAIN_ID", self.ros_domain_id)
         self.tmux.set_global_env("RMW_IMPLEMENTATION", self.rmw_implementation)
@@ -543,8 +575,9 @@ class StackManager:
                 "预览模式：将进入 STOPPING → 等待启动阶段边界收敛 → 核验实例身份后取消目标并停用生命周期入口 → 验证 /cmd_vel 唯一连续零速 → 按实例 ID 拆栈 → 拆栈后后台独立通知录包收尾验包。",
             )
 
-        # Immediately assert stop flag BEFORE waiting on teardown_lock so any running start aborts!
-        self.store.request_stop("user_stop")
+        # Immediately assert stop flag AND increment monotonic stop_epoch BEFORE waiting on teardown_lock
+        # so any pre-preflight or unscheduled start thread is permanently invalidated even after IDLE!
+        self.store.bump_stop_epoch("user_stop")
 
         try:
             with self.store.teardown_lock():
@@ -707,9 +740,11 @@ class StackManager:
                     nav_identity_verified = True
 
         stop_safety: Optional[StopSafetyOutcome] = None
+        control_fault_reasons: List[str] = []
+        teardown_fault_reasons: List[str] = []
         t_safety_0 = time.monotonic()
         if owned.nav_tmux_session and nav_identity_verified:
-            _emit("[停机 2/5] 正在取消目标、核验并停用生命周期入口、确认 /cmd_vel 唯一连续零速...")
+            _emit("[停机 2/5] 正在取消目标、封口生命周期入口并全窗复核 /cmd_vel 唯一连续零速...")
             stop_safety = self.ros_probe.cancel_deactivate_and_observe_zero_cmd_vel(
                 expect_nav_services=True,
                 deactivate_lifecycle=True,
@@ -717,6 +752,8 @@ class StackManager:
             step_timings.append(f"安全停控={time.monotonic() - t_safety_0:.2f}s")
             details.append(
                 f"[停控 1/4] 生命周期入口封口：{stop_safety.deactivate_status}"
+                f" (lifecycle_manager_paused={stop_safety.lifecycle_manager_paused}, "
+                f"late_activation={stop_safety.late_activation_detected})"
             )
             details.append(f"[停控 2/4] CancelGoal 状态：{stop_safety.cancel_status}")
             details.append(
@@ -728,24 +765,28 @@ class StackManager:
                 "[停控 4/4] 底盘物理停稳：未确认（无独立轮速反馈，请现场目视确认；软件停机不替代硬件急停！）"
             )
             details.extend(stop_safety.notes)
-            deact_ok = stop_safety.deactivate_status in ("deactivated", "already_inactive")
-            # If both lifecycle nodes are verified stably non-active (e.g. unconfigured during mid-start interrupt),
-            # action cancel services may not yet exist; any other cancel failure still faults.
+            sealed_statuses = ("deactivated", "finalized_sealed", "already_inactive_sealed")
+            deact_ok = stop_safety.deactivate_status in sealed_statuses
             cancel_bad = stop_safety.cancel_status in ("timeout", "error", "rejected") or (
                 stop_safety.cancel_status == "service_missing"
-                and stop_safety.deactivate_status != "already_inactive"
+                and stop_safety.deactivate_status
+                not in ("finalized_sealed", "already_inactive_sealed")
             )
-            if (
-                not deact_ok
-                or cancel_bad
-                or not stop_safety.zero_cmd_observed
-                or not stop_safety.sole_publisher_verified
-            ):
-                fault_reasons.append(
-                    f"停机前安全停控未完全确认(deactivate={stop_safety.deactivate_status}, "
+            stop_safety.stop_control_verified = bool(
+                deact_ok
+                and not cancel_bad
+                and stop_safety.zero_cmd_observed
+                and stop_safety.sole_publisher_verified
+            )
+            if not stop_safety.stop_control_verified:
+                c_reason = (
+                    f"停控未核实(deactivate={stop_safety.deactivate_status}, "
                     f"cancel={stop_safety.cancel_status}, "
                     f"zero={stop_safety.zero_cmd_observed}, sole_pub={stop_safety.sole_publisher_verified})"
                 )
+                control_fault_reasons.append(c_reason)
+                fault_reasons.append(c_reason)
+                _emit(f"[停机 2/5] {c_reason}；立即按已核验实例 ID 拆栈收敛...")
         else:
             step_timings.append(f"安全停控(跳过)={time.monotonic() - t_safety_0:.2f}s")
             stop_safety = StopSafetyOutcome(
@@ -753,6 +794,7 @@ class StackManager:
                 cancel_status="skipped",
                 zero_cmd_observed=False,
                 zero_cmd_duration_s=0.0,
+                stop_control_verified=not bool(owned.nav_tmux_session and nav_probe_state != TriState.ABSENT),
                 notes=["无已核验实例身份的运行中 Nav2 会话，跳过全局 Action 取消与零速观测。"],
             )
             if not owned.nav_tmux_session or nav_probe_state == TriState.ABSENT:
@@ -775,7 +817,9 @@ class StackManager:
             if ok_nav:
                 details.append(f"已关闭导航会话：{owned.nav_tmux_session} ({msg_nav}, {dt_nav:.2f}s)")
             else:
-                fault_reasons.append(f"关闭导航会话失败 ({owned.nav_tmux_session})：{msg_nav}")
+                r = f"关闭导航会话失败 ({owned.nav_tmux_session})：{msg_nav}"
+                teardown_fault_reasons.append(r)
+                fault_reasons.append(r)
                 remaining_owned.nav_tmux_session = owned.nav_tmux_session
                 remaining_owned.nav_session_token = owned.nav_session_token
 
@@ -793,7 +837,9 @@ class StackManager:
             if ok_doc:
                 details.append(f"已关闭高程图容器：{ELEVATION_CONTAINER_NAME} ({msg_doc}, {dt_doc:.2f}s)")
             else:
-                fault_reasons.append(f"关闭高程图容器失败 ({ELEVATION_CONTAINER_NAME})：{msg_doc}")
+                r = f"关闭高程图容器失败 ({ELEVATION_CONTAINER_NAME})：{msg_doc}"
+                teardown_fault_reasons.append(r)
+                fault_reasons.append(r)
                 remaining_owned.started_elevation_container = True
                 remaining_owned.elevation_container_token = owned.elevation_container_token
 
@@ -816,7 +862,9 @@ class StackManager:
             if ok_livo:
                 details.append(f"已关闭定位会话：{owned.livo_tmux_session} ({msg_livo}, {dt_livo:.2f}s)")
             else:
-                fault_reasons.append(f"关闭定位会话失败 ({owned.livo_tmux_session})：{msg_livo}")
+                r = f"关闭定位会话失败 ({owned.livo_tmux_session})：{msg_livo}"
+                teardown_fault_reasons.append(r)
+                fault_reasons.append(r)
                 remaining_owned.livo_tmux_session = owned.livo_tmux_session
                 remaining_owned.livo_session_token = owned.livo_session_token
 
@@ -826,13 +874,46 @@ class StackManager:
         snap = self.ros_probe.snapshot(sample_topics=(), check_lifecycle=False)
         step_timings.append(f"退出核验={time.monotonic() - t_post_0:.2f}s")
         if not snap.probe_ok:
-            fault_reasons.append(f"停机后 ROS 图核验失败（无法确认 /cmd_vel 已清空）：{snap.error}")
+            r = f"停机后 ROS 图核验失败（无法确认 /cmd_vel 已清空）：{snap.error}"
+            teardown_fault_reasons.append(r)
+            fault_reasons.append(r)
         elif snap.cmd_vel_publishers:
             pub_desc = ", ".join(
                 f"{p.node_full_name}[gid={p.endpoint_gid[:8] or '?'},PID={p.local_pids or '未核实'}]"
                 for p in snap.cmd_vel_publishers
             )
-            fault_reasons.append(f"停机后仍检测到 /cmd_vel 发布端点：{pub_desc}（未自动强杀未知进程）")
+            r = f"停机后仍检测到 /cmd_vel 发布端点：{pub_desc}（未自动强杀未知进程）"
+            teardown_fault_reasons.append(r)
+            fault_reasons.append(r)
+
+        process_teardown_ok = (
+            not teardown_fault_reasons
+            and not remaining_owned.any_claimed()
+            and not unresolved_inflight_stage
+        )
+        if stop_safety is not None:
+            stop_safety.process_teardown_ok = process_teardown_ok
+
+        # Explicitly report process teardown status SEPARATELY from stop-control verification status!
+        proc_line = (
+            "[停机结果-进程退出] 已退出（受管资源已全部按实例 ID 退出且停后 ROS 核验 0 残留）"
+            if process_teardown_ok
+            else "[停机结果-进程退出] 未完全退出或核验失败（"
+            + ("；".join(teardown_fault_reasons) or "存在未收敛在途阶段")
+            + "）"
+        )
+        if owned.nav_tmux_session and nav_identity_verified:
+            ctrl_line = (
+                "[停机结果-停控核实] 已核实（生命周期入口已封口且确认唯一持续零指令）"
+                if stop_safety and stop_safety.stop_control_verified
+                else "[停机结果-停控核实] 停控未核实（" + "；".join(control_fault_reasons) + "）"
+            )
+        else:
+            ctrl_line = "[停机结果-停控核实] 已跳过（无已核验运行中 Nav2 会话）"
+        details.append(proc_line)
+        details.append(ctrl_line)
+        _emit(proc_line)
+        _emit(ctrl_line)
 
         total_stop_s = time.monotonic() - t_stop_total_0
         timeline_line = f"[停机分段耗时] {' | '.join(step_timings)} | 总计={total_stop_s:.2f}s"
@@ -953,6 +1034,7 @@ class StackManager:
         custom_params: Optional[str] = None,
         allow_unvalidated_2d: bool = False,
         readiness_timeout_s: float = 25.0,
+        expected_stop_epoch: Optional[int] = None,
     ) -> StackActionResult:
         if mode == "2d":
             nav_profile = "with_tf"
@@ -971,6 +1053,25 @@ class StackManager:
             params_name = custom_params or "nav2_params_draw.yaml"
         else:
             return StackActionResult(False, "INVALID_PROFILE", f"未知单导航会话模式：{mode}")
+
+        # Capture/verify stop_epoch ticket BEFORE preflight conflict checks!
+        if expected_stop_epoch is None:
+            ok_ticket, expected_stop_epoch, ticket_msg = self.store.capture_start_ticket()
+            if not ok_ticket:
+                return StackActionResult(False, "INTERRUPTED_BY_STOP", ticket_msg)
+        else:
+            with self.store.short_lock():
+                pre_cur = self.store.load()
+                if (
+                    self.store.is_stop_requested()
+                    or pre_cur.phase == "STOPPING"
+                    or pre_cur.stop_epoch != expected_stop_epoch
+                ):
+                    return StackActionResult(
+                        False,
+                        "INTERRUPTED_BY_STOP",
+                        "单导航启动请求在预检前已被「一键停止」取消（stop_epoch 已递增），未触碰任何资源。",
+                    )
 
         # Tri-state probe check (allow external livo_system, forbid any running nav session or /cmd_vel publisher!)
         t_state, live_tmux_list, t_err = self.tmux.list_sessions_tristate()
@@ -1005,6 +1106,12 @@ class StackManager:
 
         with self.store.short_lock():
             cur = self.store.load()
+            if self.store.is_stop_requested() or cur.stop_epoch != expected_stop_epoch:
+                return StackActionResult(
+                    False,
+                    "INTERRUPTED_BY_STOP",
+                    "单导航启动请求在预检阶段已被「一键停止」取消（stop_epoch 已递增），未触碰任何资源。",
+                )
             if cur.in_flight_stage and _is_inflight_owner_alive(
                 cur.in_flight_run_id, cur.in_flight_owner_pid
             ):
@@ -1033,6 +1140,7 @@ class StackManager:
             state = RuntimeState(
                 phase="STARTING",
                 generation=my_gen,
+                stop_epoch=cur.stop_epoch,
                 run_id=my_run_id,
                 in_flight_stage="nav",
                 in_flight_run_id=my_run_id,
@@ -1054,7 +1162,11 @@ class StackManager:
             if self.store.is_stop_requested():
                 return True
             cur_st = self.store.load()
-            return cur_st.run_id != my_run_id or cur_st.phase in ("STOPPING", "IDLE")
+            return (
+                cur_st.stop_epoch != expected_stop_epoch
+                or cur_st.run_id != my_run_id
+                or cur_st.phase in ("STOPPING", "IDLE")
+            )
 
         self.tmux.set_global_env("ROS_DOMAIN_ID", self.ros_domain_id)
         self.tmux.set_global_env("RMW_IMPLEMENTATION", self.rmw_implementation)

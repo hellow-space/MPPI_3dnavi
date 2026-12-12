@@ -230,6 +230,8 @@ class RosProbe:
             zero_cmd_observed=bool(raw["zero_cmd_observed"]),
             zero_cmd_duration_s=float(raw["zero_cmd_duration_s"]),
             sole_publisher_verified=bool(raw.get("sole_publisher_verified", False)),
+            lifecycle_manager_paused=bool(raw.get("lifecycle_manager_paused", False)),
+            late_activation_detected=bool(raw.get("late_activation_detected", False)),
             chassis_stop_status=raw.get("chassis_stop_status", "unconfirmed_no_wheel_feedback"),
             notes=list(raw.get("notes", [])),
         )
@@ -590,148 +592,202 @@ def _worker_cancel_and_observe_zero(
         else:
             cancel_status = "no_active_goal"
 
-    # 2. Check GetState per target, deactivate ONLY active nodes, and re-verify against autostart races!
+    # 2. Verifiable lifecycle seal: pause lifecycle_manager if present, deactivate active nodes,
+    #    and seal unpaused non-active nodes into irreversible terminal `finalized` state!
+    #    Furthermore, continuously re-poll GetState DURING the entire zero-velocity window so a queued
+    #    autostart firing mid-window is caught immediately (never relying on a short pre-window snapshot).
     deactivate_status = "skipped"
+    manager_paused = False
+    late_activation_detected = False
+    deact_targets = ("bt_navigator", "controller_server")
+    stable_inactive_labels = {"unconfigured", "inactive", "finalized"}
+    transitional_labels = {
+        "configuring",
+        "activating",
+        "deactivating",
+        "cleaningup",
+        "shuttingdown",
+    }
+
+    get_clients: Dict[str, Any] = {}
+    chg_clients: Dict[str, Any] = {}
+    mgr_client: Any = None
+    mgr_req_cls: Any = None
+    ever_active: Dict[str, bool] = {t: False for t in deact_targets}
+    deact_succeeded_once: Dict[str, bool] = {t: False for t in deact_targets}
+    shutdown_refused: Dict[str, bool] = {t: False for t in deact_targets}
+    last_observed_state: Dict[str, str] = {t: "unknown" for t in deact_targets}
+
     if deactivate_lifecycle:
-        deact_targets = ("bt_navigator", "controller_server")
-        stable_inactive_labels = {"unconfigured", "inactive", "finalized"}
-        transitional_labels = {
-            "configuring",
-            "activating",
-            "deactivating",
-            "cleaningup",
-            "shuttingdown",
-        }
         get_clients = {
             t: node.create_client(GetState, f"/{t}/get_state") for t in deact_targets
         }
         chg_clients = {
             t: node.create_client(ChangeState, f"/{t}/change_state") for t in deact_targets
         }
+        try:
+            from nav2_msgs.srv import ManageLifecycleNodes
 
-        def _query_states(wait_s: float = 0.35) -> Dict[str, str]:
-            w_end = time.monotonic() + wait_s
-            while time.monotonic() < w_end:
-                rclpy.spin_once(node, timeout_sec=0.05)
-                if all(c.service_is_ready() for c in get_clients.values()):
-                    break
-            futs = {}
-            out: Dict[str, str] = {}
-            for t, cli in get_clients.items():
-                if cli.service_is_ready():
-                    futs[t] = cli.call_async(GetState.Request())
-                else:
-                    out[t] = "unreachable"
-            f_end = time.monotonic() + 0.55
-            while futs and time.monotonic() < f_end:
-                rclpy.spin_once(node, timeout_sec=0.05)
-                for t in [k for k, f in futs.items() if f.done()]:
-                    fut = futs.pop(t)
-                    try:
-                        out[t] = str(fut.result().current_state.label)
-                    except Exception:
-                        out[t] = "error"
-            for t in futs:
-                out[t] = "timeout"
-            return out
+            mgr_req_cls = ManageLifecycleNodes.Request
+            mgr_client = node.create_client(
+                ManageLifecycleNodes, "/lifecycle_manager_navigation/manage_nodes"
+            )
+        except Exception:
+            mgr_client = None
+            mgr_req_cls = None
 
-        def _request_deactivate(targets_to_deact: List[str]) -> Dict[str, bool]:
-            w_end = time.monotonic() + 0.30
-            while time.monotonic() < w_end:
-                rclpy.spin_once(node, timeout_sec=0.05)
-                if all(chg_clients[t].service_is_ready() for t in targets_to_deact):
-                    break
-            futs = {}
-            res_map: Dict[str, bool] = {}
-            for t in targets_to_deact:
-                cli = chg_clients[t]
-                if cli.service_is_ready():
-                    req = ChangeState.Request()
-                    req.transition.id = Transition.TRANSITION_DEACTIVATE
-                    futs[t] = cli.call_async(req)
-                else:
-                    res_map[t] = False
-            f_end = time.monotonic() + 0.90
-            while futs and time.monotonic() < f_end:
-                rclpy.spin_once(node, timeout_sec=0.05)
-                for t in [k for k, f in futs.items() if f.done()]:
-                    fut = futs.pop(t)
-                    try:
-                        res_map[t] = bool(fut.result().success)
-                    except Exception:
-                        res_map[t] = False
-            for t in futs:
+    def _try_pause_lifecycle_manager(wait_s: float = 0.20) -> bool:
+        nonlocal manager_paused
+        if manager_paused:
+            return True
+        if mgr_client is None or mgr_req_cls is None:
+            return False
+        w_end = time.monotonic() + wait_s
+        while time.monotonic() < w_end and not mgr_client.service_is_ready():
+            rclpy.spin_once(node, timeout_sec=0.04)
+        if not mgr_client.service_is_ready():
+            return False
+        req = mgr_req_cls()
+        req.command = mgr_req_cls.PAUSE
+        fut = mgr_client.call_async(req)
+        f_end = time.monotonic() + 0.85
+        while not fut.done() and time.monotonic() < f_end:
+            rclpy.spin_once(node, timeout_sec=0.04)
+        if fut.done():
+            try:
+                if bool(fut.result().success):
+                    manager_paused = True
+                    notes.append("已暂停 /lifecycle_manager_navigation（阻断后续 autostart 激活）")
+                    return True
+            except Exception:
+                pass
+        return False
+
+    def _query_states(wait_s: float = 0.25) -> Dict[str, str]:
+        if not get_clients:
+            return {}
+        w_end = time.monotonic() + wait_s
+        while time.monotonic() < w_end:
+            rclpy.spin_once(node, timeout_sec=0.04)
+            if all(c.service_is_ready() for c in get_clients.values()):
+                break
+        futs = {}
+        out: Dict[str, str] = {}
+        for t, cli in get_clients.items():
+            if cli.service_is_ready():
+                futs[t] = cli.call_async(GetState.Request())
+            else:
+                out[t] = "unreachable"
+        f_end = time.monotonic() + 0.50
+        while futs and time.monotonic() < f_end:
+            rclpy.spin_once(node, timeout_sec=0.04)
+            for t in [k for k, f in futs.items() if f.done()]:
+                fut = futs.pop(t)
+                try:
+                    out[t] = str(fut.result().current_state.label)
+                except Exception:
+                    out[t] = "error"
+        for t in futs:
+            out[t] = "timeout"
+        return out
+
+    def _request_transitions(targets_trans: Dict[str, int]) -> Dict[str, bool]:
+        if not targets_trans:
+            return {}
+        w_end = time.monotonic() + 0.25
+        while time.monotonic() < w_end:
+            rclpy.spin_once(node, timeout_sec=0.04)
+            if all(chg_clients[t].service_is_ready() for t in targets_trans):
+                break
+        futs = {}
+        res_map: Dict[str, bool] = {}
+        for t, trans_id in targets_trans.items():
+            cli = chg_clients[t]
+            if cli.service_is_ready():
+                req = ChangeState.Request()
+                req.transition.id = trans_id
+                futs[t] = cli.call_async(req)
+            else:
                 res_map[t] = False
-            return res_map
+        f_end = time.monotonic() + 0.85
+        while futs and time.monotonic() < f_end:
+            rclpy.spin_once(node, timeout_sec=0.04)
+            for t in [k for k, f in futs.items() if f.done()]:
+                fut = futs.pop(t)
+                try:
+                    res_map[t] = bool(fut.result().success)
+                except Exception:
+                    res_map[t] = False
+        for t in futs:
+            res_map[t] = False
+        return res_map
 
-        # Bounded settle & double-check window (catches autostart transitioning inactive -> active!)
-        node_outcome: Dict[str, str] = {t: "pending" for t in deact_targets}
-        first_inactive_seen: Dict[str, Optional[float]] = {t: None for t in deact_targets}
-        deact_succeeded_once: Dict[str, bool] = {t: False for t in deact_targets}
-        last_observed_state: Dict[str, str] = {t: "unknown" for t in deact_targets}
+    def _target_is_sealed(t: str) -> bool:
+        st = last_observed_state.get(t, "unknown")
+        if st == "finalized":
+            return True
+        if manager_paused and st in stable_inactive_labels:
+            return True
+        return False
 
-        recheck_hold_s = 0.35
-        loop_deadline = time.monotonic() + 2.6
+    if deactivate_lifecycle:
+        # Initial snapshot BEFORE pausing lifecycle manager so we know whether nodes were active
+        init_states = _query_states(wait_s=0.25)
+        for t in deact_targets:
+            st = init_states.get(t, "unreachable")
+            last_observed_state[t] = st
+            if st == "active":
+                ever_active[t] = True
+
+        _try_pause_lifecycle_manager(wait_s=0.20)
+
+        loop_deadline = time.monotonic() + 2.2
         while time.monotonic() < loop_deadline:
-            states = _query_states(wait_s=0.25)
-            now_m = time.monotonic()
-            to_deactivate: List[str] = []
+            states = _query_states(wait_s=0.20)
+            to_trans: Dict[str, int] = {}
+            any_transitional = False
 
             for t in deact_targets:
                 st = states.get(t, "unreachable")
                 last_observed_state[t] = st
                 if st == "active":
-                    first_inactive_seen[t] = None
-                    node_outcome[t] = "active_needs_deactivate"
-                    to_deactivate.append(t)
+                    ever_active[t] = True
+                    to_trans[t] = Transition.TRANSITION_DEACTIVATE
                 elif st in transitional_labels:
-                    # Node is mid-transition (e.g. configuring/activating via autostart): never declare safe yet!
-                    first_inactive_seen[t] = None
-                    node_outcome[t] = f"transitional:{st}"
-                elif st in stable_inactive_labels:
-                    if first_inactive_seen[t] is None:
-                        first_inactive_seen[t] = now_m
-                    if (now_m - first_inactive_seen[t]) >= recheck_hold_s:
-                        node_outcome[t] = (
-                            "deactivated" if deact_succeeded_once[t] else "already_inactive"
-                        )
-                else:
-                    first_inactive_seen[t] = None
-                    node_outcome[t] = st  # unreachable | timeout | error
+                    any_transitional = True
+                elif st == "inactive" and not manager_paused and not shutdown_refused[t]:
+                    to_trans[t] = Transition.TRANSITION_INACTIVE_SHUTDOWN
+                elif st == "unconfigured" and not manager_paused and not shutdown_refused[t]:
+                    to_trans[t] = Transition.TRANSITION_UNCONFIGURED_SHUTDOWN
 
-            if to_deactivate:
-                res_deact = _request_deactivate(to_deactivate)
-                for t, ok_d in res_deact.items():
-                    if ok_d:
+            if to_trans:
+                res_tr = _request_transitions(to_trans)
+                for t, trans_id in to_trans.items():
+                    ok_t = res_tr.get(t, False)
+                    if trans_id == Transition.TRANSITION_DEACTIVATE and ok_t:
                         deact_succeeded_once[t] = True
-                time.sleep(0.15)
+                    elif trans_id in (
+                        Transition.TRANSITION_INACTIVE_SHUTDOWN,
+                        Transition.TRANSITION_UNCONFIGURED_SHUTDOWN,
+                    ) and not ok_t:
+                        shutdown_refused[t] = True
+                time.sleep(0.08)
                 continue
 
-            if all(node_outcome[t] in ("deactivated", "already_inactive") for t in deact_targets):
+            if all(_target_is_sealed(t) for t in deact_targets):
                 break
-            time.sleep(0.15)
+            # If no node is active or transitional and every non-sealed node already refused shutdown
+            # (or is unreachable), don't burn the entire pre-window budget: move to zero-vel + teardown!
+            if not any_transitional and all(
+                _target_is_sealed(t)
+                or (last_observed_state[t] in ("unconfigured", "inactive") and shutdown_refused[t])
+                for t in deact_targets
+            ):
+                break
+            time.sleep(0.10)
 
-        safe_targets = [
-            t for t in deact_targets if node_outcome[t] in ("deactivated", "already_inactive")
-        ]
-        state_summary = ", ".join(
-            f"{t}={node_outcome[t]}({last_observed_state[t]})" for t in deact_targets
-        )
-        if len(safe_targets) == len(deact_targets):
-            if any(node_outcome[t] == "deactivated" for t in deact_targets):
-                deactivate_status = "deactivated"
-                notes.append(f"已核实停用生命周期入口（阻断新目标注入）：{state_summary}")
-            else:
-                deactivate_status = "already_inactive"
-                notes.append(f"生命周期节点已复核稳定处于非激活态：{state_summary}")
-        elif safe_targets:
-            deactivate_status = "partial"
-            notes.append(f"生命周期入口仅部分停用：{state_summary}")
-        else:
-            deactivate_status = "error"
-            notes.append(f"生命周期入口未能确认停用：{state_summary}")
-
-    # 3. Passively observe /cmd_vel for continuous zero velocity with bounded inter-frame gap & sole publisher!
+    # 3. Passively observe /cmd_vel for continuous zero velocity with bounded inter-frame gap,
+    #    sole publisher check, AND continuous GetState lifecycle supervision across the ENTIRE window!
     zero_streak_start: Optional[float] = None
     last_zero_frame_t: Optional[float] = None
     zero_frame_count = 0
@@ -748,14 +804,21 @@ def _worker_cancel_and_observe_zero(
         fn = f"{ns}/{infos[0].node_name}" if ns else f"/{infos[0].node_name}"
         return fn == EXPECTED_CMD_VEL_PUBLISHER
 
+    def _reset_zero_streak(*, clear_best: bool = False) -> None:
+        nonlocal zero_streak_start, last_zero_frame_t, zero_frame_count, best_zero_hold, zero_observed
+        zero_streak_start = None
+        last_zero_frame_t = None
+        zero_frame_count = 0
+        zero_observed = False
+        if clear_best:
+            best_zero_hold = 0.0
+
     def _on_cmd(msg: Twist) -> None:
         nonlocal zero_streak_start, last_zero_frame_t, zero_frame_count, best_zero_hold, zero_observed, nonzero_seen, sole_pub_all_ticks
         now_m = time.monotonic()
         if not _check_sole_pub():
             sole_pub_all_ticks = False
-            zero_streak_start = None
-            last_zero_frame_t = None
-            zero_frame_count = 0
+            _reset_zero_streak()
             return
 
         vals = (
@@ -768,9 +831,7 @@ def _worker_cancel_and_observe_zero(
         )
         if not all(isfinite(v) for v in vals) or not all(abs(v) <= 1e-4 for v in vals):
             nonzero_seen = True
-            zero_streak_start = None
-            last_zero_frame_t = None
-            zero_frame_count = 0
+            _reset_zero_streak()
             return
 
         # Enforce maximum inter-frame gap so sparse/dead stream cannot fake continuous zero!
@@ -790,14 +851,119 @@ def _worker_cancel_and_observe_zero(
         if held >= zero_hold_s and zero_frame_count >= 3:
             zero_observed = True
 
+    def _supervise_lifecycle_once() -> bool:
+        """Re-check GetState during/at-end of zero-vel window. Returns True iff no target is active/transitional."""
+        nonlocal late_activation_detected
+        if not deactivate_lifecycle:
+            return True
+        cur_states = _query_states(wait_s=0.05)
+        active_or_trans = False
+        to_trans: Dict[str, int] = {}
+        for t in deact_targets:
+            st = cur_states.get(t, "unreachable")
+            last_observed_state[t] = st
+            if st == "active":
+                ever_active[t] = True
+                active_or_trans = True
+                late_activation_detected = True
+                to_trans[t] = Transition.TRANSITION_DEACTIVATE
+            elif st in transitional_labels:
+                active_or_trans = True
+                late_activation_detected = True
+            elif st == "inactive" and not manager_paused and not shutdown_refused[t]:
+                to_trans[t] = Transition.TRANSITION_INACTIVE_SHUTDOWN
+            elif st == "unconfigured" and not manager_paused and not shutdown_refused[t]:
+                to_trans[t] = Transition.TRANSITION_UNCONFIGURED_SHUTDOWN
+
+        if active_or_trans:
+            _reset_zero_streak(clear_best=True)
+            if not manager_paused:
+                _try_pause_lifecycle_manager(wait_s=0.05)
+        if to_trans:
+            res_tr = _request_transitions(to_trans)
+            for t, trans_id in to_trans.items():
+                ok_t = res_tr.get(t, False)
+                if trans_id == Transition.TRANSITION_DEACTIVATE and ok_t:
+                    deact_succeeded_once[t] = True
+                elif trans_id in (
+                    Transition.TRANSITION_INACTIVE_SHUTDOWN,
+                    Transition.TRANSITION_UNCONFIGURED_SHUTDOWN,
+                ) and not ok_t:
+                    shutdown_refused[t] = True
+            # Refresh state immediately after any transition so final status reflects current reality
+            refreshed = _query_states(wait_s=0.05)
+            for t in deact_targets:
+                last_observed_state[t] = refreshed.get(t, last_observed_state[t])
+            if any(
+                last_observed_state[t] == "active" or last_observed_state[t] in transitional_labels
+                for t in deact_targets
+            ):
+                active_or_trans = True
+                _reset_zero_streak()
+        return not active_or_trans
+
     _sub = node.create_subscription(Twist, "/cmd_vel", _on_cmd, 10)
     obs_end = time.monotonic() + max(zero_hold_s + 0.35, observe_timeout_s)
-    while time.monotonic() < obs_end and not zero_observed:
+    last_lc_poll = 0.0
+    while time.monotonic() < obs_end:
         rclpy.spin_once(node, timeout_sec=0.05)
-        if last_zero_frame_t is not None and (time.monotonic() - last_zero_frame_t) > max_frame_gap_s:
-            zero_streak_start = None
-            last_zero_frame_t = None
-            zero_frame_count = 0
+        now_m = time.monotonic()
+        if last_zero_frame_t is not None and (now_m - last_zero_frame_t) > max_frame_gap_s:
+            _reset_zero_streak()
+        if deactivate_lifecycle and (zero_observed or (now_m - last_lc_poll) >= 0.10):
+            last_lc_poll = now_m
+            lc_clean = _supervise_lifecycle_once()
+            if zero_observed and lc_clean:
+                break
+        elif not deactivate_lifecycle and zero_observed:
+            break
+
+    # Final post-window GetState verification so no late activation at the tail edge slips through!
+    if deactivate_lifecycle:
+        final_clean = _supervise_lifecycle_once()
+        state_summary = ", ".join(
+            f"{t}={last_observed_state[t]}(sealed={_target_is_sealed(t)})" for t in deact_targets
+        )
+        if not final_clean:
+            zero_observed = False
+            deactivate_status = "late_activation_unsealed" if late_activation_detected else "error"
+            notes.append(
+                f"零速观察窗内或结束前检测到节点重新激活/过渡，无法确认封口：{state_summary}"
+            )
+        elif all(_target_is_sealed(t) for t in deact_targets):
+            if any(deact_succeeded_once.values()) or (manager_paused and any(ever_active.values())):
+                deactivate_status = "deactivated"
+                notes.append(
+                    f"已核实停用并封口生命周期入口（全零速窗持续复核通过）：{state_summary}"
+                )
+            elif all(last_observed_state[t] == "finalized" for t in deact_targets):
+                deactivate_status = "finalized_sealed"
+                notes.append(
+                    f"生命周期节点已进入终态 finalized（不可再被 autostart 激活）：{state_summary}"
+                )
+            else:
+                deactivate_status = "already_inactive_sealed"
+                notes.append(
+                    f"lifecycle_manager 已暂停且生命周期节点全程保持非激活：{state_summary}"
+                )
+        elif all(last_observed_state[t] in stable_inactive_labels for t in deact_targets):
+            if late_activation_detected:
+                deactivate_status = "late_activation_unsealed"
+                notes.append(
+                    f"零速窗内曾发生延迟激活且未能完成终态/管理器封口：{state_summary}"
+                )
+            else:
+                deactivate_status = "unsealed_mid_start"
+                notes.append(
+                    "节点观测期为非激活，但未确认 lifecycle_manager 暂停且未能进入终态 finalized，"
+                    f"不能保证拆栈前无排队 autostart 激活：{state_summary}"
+                )
+        elif any(_target_is_sealed(t) for t in deact_targets):
+            deactivate_status = "partial"
+            notes.append(f"生命周期入口仅部分封口：{state_summary}")
+        else:
+            deactivate_status = "error"
+            notes.append(f"生命周期入口未能确认停用或封口：{state_summary}")
 
     sole_verified = sole_pub_all_ticks and _check_sole_pub()
     if not sole_verified:
@@ -815,6 +981,8 @@ def _worker_cancel_and_observe_zero(
         "zero_cmd_observed": zero_observed,
         "zero_cmd_duration_s": round(best_zero_hold, 3),
         "sole_publisher_verified": sole_verified,
+        "lifecycle_manager_paused": manager_paused,
+        "late_activation_detected": late_activation_detected,
         "chassis_stop_status": "unconfirmed_no_wheel_feedback",
         "notes": notes,
     }

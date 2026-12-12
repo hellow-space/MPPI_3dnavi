@@ -79,24 +79,31 @@ LEGACY_SHORTCUTS=(
     "05-record-bag-stop-verify.desktop"
 )
 
-# 无论安装还是卸载，先清理旧版 6 个分散图标避免桌面冗余
-for fname in "${LEGACY_SHORTCUTS[@]}"; do
-    rm -f "${TARGET_DESKTOP}/${fname}"
-done
-
 if "${UNINSTALL}"; then
+    for fname in "${LEGACY_SHORTCUTS[@]}"; do
+        rm -f "${TARGET_DESKTOP}/${fname}"
+    done
     rm -f "${TARGET_DESKTOP}/${PANEL_DESKTOP_FILE}"
     echo "已从 ${TARGET_DESKTOP} 移除 MPPI 导航控制面板图标及旧版快捷方式。"
     exit 0
 fi
 
+# 先校验并原子安装新面板图标，确认可执行/可读后再清理旧版 6 个图标，
+# 避免安装失败时把原有的停止入口一并误删！
 if [[ ! -x "${PANEL_LAUNCHER}" ]]; then
-    echo "找不到可执行面板启动脚本: ${PANEL_LAUNCHER}" >&2
+    echo "找不到可执行面板启动脚本: ${PANEL_LAUNCHER}（已保留原有桌面快捷方式不做删除）" >&2
+    exit 1
+fi
+if ! bash -n "${PANEL_LAUNCHER}" >/dev/null 2>&1; then
+    echo "面板启动脚本语法校验失败: ${PANEL_LAUNCHER}（已保留原有桌面快捷方式不做删除）" >&2
     exit 1
 fi
 
 PANEL_PATH="${TARGET_DESKTOP}/${PANEL_DESKTOP_FILE}"
-cat > "${PANEL_PATH}" <<EOF
+TMP_PANEL_PATH="${TARGET_DESKTOP}/.${PANEL_DESKTOP_FILE}.tmp.$$"
+trap 'rm -f "${TMP_PANEL_PATH}"' EXIT
+
+cat > "${TMP_PANEL_PATH}" <<EOF
 [Desktop Entry]
 Version=1.0
 Type=Application
@@ -108,7 +115,20 @@ Icon=applications-system
 Exec=${PANEL_LAUNCHER}
 Categories=Utility;Robotics;
 EOF
-chmod 0755 "${PANEL_PATH}"
+chmod 0755 "${TMP_PANEL_PATH}"
+
+if [[ ! -s "${TMP_PANEL_PATH}" || ! -x "${TMP_PANEL_PATH}" ]]; then
+    echo "新控制面板桌面图标写入校验失败（已保留原有桌面快捷方式不做删除）" >&2
+    exit 1
+fi
+
+mv -f "${TMP_PANEL_PATH}" "${PANEL_PATH}"
+trap - EXIT
+
+if [[ ! -s "${PANEL_PATH}" || ! -x "${PANEL_PATH}" ]]; then
+    echo "新控制面板桌面图标落盘校验失败: ${PANEL_PATH}（已保留原有桌面快捷方式不做删除）" >&2
+    exit 1
+fi
 
 GIO_WARN=0
 if command -v gio >/dev/null 2>&1; then
@@ -118,6 +138,11 @@ if command -v gio >/dev/null 2>&1; then
 else
     GIO_WARN=1
 fi
+
+# 新面板图标安装并校验成功后，再清理旧版 6 个分散图标避免桌面冗余
+for fname in "${LEGACY_SHORTCUTS[@]}"; do
+    rm -f "${TARGET_DESKTOP}/${fname}"
+done
 
 echo "已安装单窗口控制面板图标到: ${PANEL_PATH}"
 echo "（已同步清理旧版 6 个分散桌面图标；2D 启动按钮在冷启动验收前保持面板内灰显禁用。）"

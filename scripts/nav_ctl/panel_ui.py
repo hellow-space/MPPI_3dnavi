@@ -4,15 +4,17 @@ from __future__ import annotations
 
 import argparse
 from datetime import datetime
+import json
 import os
 from pathlib import Path
 import queue
 import sys
 import threading
+import time
 from typing import Any, Dict, List, Optional
 
 from .bag_recorder import BagRecorderManager, RecordActionResult
-from .models import BagVerificationReport, PROFILES
+from .models import BagVerificationReport, ColumnReport, PROFILES
 from .stack_manager import StackActionResult, StackManager
 from .state_lock import LockBusyError, StateStore
 
@@ -117,8 +119,31 @@ class PanelController:
             self._start_busy = True
         self._emit_busy()
 
+        # Synchronously capture monotonic stop_epoch ticket BEFORE spawning worker thread!
+        # Any subsequent `trigger_stop()` immediately bumps stop_epoch so even an unscheduled
+        # start thread can NEVER run after STOP finishes.
+        try:
+            ok_ticket, ticket_epoch, ticket_msg = self.store.capture_start_ticket()
+        except Exception as exc:
+            with self._lock:
+                self._start_busy = False
+            self._emit_busy()
+            self._emit_log(f"[启动仲裁失败] {exc}")
+            self.events.put(("action_done", {"action": "start", "ok": False, "code": "LOCK_BUSY"}))
+            return False
+
+        if not ok_ticket:
+            with self._lock:
+                self._start_busy = False
+            self._emit_busy()
+            self._emit_log(f"[INTERRUPTED_BY_STOP] {ticket_msg}")
+            self.events.put(
+                ("action_done", {"action": "start", "ok": False, "code": "INTERRUPTED_BY_STOP"})
+            )
+            return False
+
         def _worker() -> None:
-            collected: List[str] = [f"action=start profile={profile}"]
+            collected: List[str] = [f"action=start profile={profile} ticket_epoch={ticket_epoch}"]
 
             def _progress(msg: str) -> None:
                 collected.append(msg)
@@ -132,6 +157,7 @@ class PanelController:
                     elevation_wait_s=self.elevation_wait_s,
                     readiness_timeout_s=self.readiness_timeout_s,
                     progress_cb=_progress,
+                    expected_stop_epoch=ticket_epoch,
                 )
                 tag = "OK" if res.ok else "ERROR"
                 summary = f"[{tag}] ({res.code}) {res.message}"
@@ -162,11 +188,68 @@ class PanelController:
         threading.Thread(target=_worker, name="panel-start", daemon=False).start()
         return True
 
+    def _watch_detached_bag_report(self, bag_dir: Path, timeout_s: float = 45.0) -> None:
+        """Background daemon watcher for detached `_finalize-bag-bg` report (never blocks stop!)."""
+        report_path = bag_dir / "bag_check_report.json"
+        deadline = time.monotonic() + max(2.0, timeout_s)
+        while time.monotonic() < deadline:
+            if report_path.is_file():
+                try:
+                    raw = json.loads(report_path.read_text(encoding="utf-8"))
+                    rep = BagVerificationReport(
+                        bag_dir=str(raw.get("bag_dir") or bag_dir),
+                        checked_at=str(raw.get("checked_at") or ""),
+                        profile=str(raw.get("profile") or "unknown"),
+                        activity_mode=str(raw.get("activity_mode") or "unknown"),
+                        manifest_summary=dict(raw.get("manifest_summary") or {}),
+                        file_integrity=ColumnReport(**raw["file_integrity"]),
+                        data_analyzability=ColumnReport(**raw["data_analyzability"]),
+                        anomaly_scan=ColumnReport(**raw["anomaly_scan"]),
+                    )
+                    self.events.put(("bag_report", rep))
+                    self._emit_log(
+                        f"[后台自动验包完成] 文件={rep.file_integrity.verdict} | "
+                        f"可分析={rep.data_analyzability.verdict} | 异常={rep.anomaly_scan.verdict} | "
+                        f"报告: {report_path}"
+                    )
+                    return
+                except Exception:
+                    # File may still be mid-write if not atomic; retry briefly
+                    pass
+            time.sleep(0.4)
+        self.events.put(
+            (
+                "bag_report_pending_timeout",
+                {"bag_dir": str(bag_dir), "report_path": str(report_path)},
+            )
+        )
+        self._emit_log(f"[后台自动验包] 仍在运行或超时未落盘，请稍后查看：{report_path}")
+
     def trigger_stop(self, *, adopt_legacy: bool = False) -> bool:
         """Highest-priority independent stop thread: NEVER queued behind start, status, or bag verify!"""
+        # Synchronously bump monotonic stop_epoch BEFORE spawning worker thread so ANY previously
+        # submitted (even unscheduled!) `trigger_start()` is invalidated immediately!
+        self.store.bump_stop_epoch("panel_stop")
+
         with self._lock:
             self._stop_active_count += 1
         self._emit_busy()
+
+        # Check if a managed recording is active so UI immediately clears stale previous-bag verdict to "验包中"
+        rec_lease = self.store.load_recorder()
+        pending_bag_dir: Optional[Path] = (
+            Path(rec_lease.bag_dir) if (rec_lease.active and rec_lease.bag_dir) else None
+        )
+        if pending_bag_dir is not None:
+            self.events.put(
+                (
+                    "bag_report_pending",
+                    {
+                        "bag_dir": str(pending_bag_dir),
+                        "report_path": str(pending_bag_dir / "bag_check_report.json"),
+                    },
+                )
+            )
 
         def _worker() -> None:
             collected: List[str] = [f"action=stop adopt_legacy={adopt_legacy}"]
@@ -190,6 +273,13 @@ class PanelController:
                     self._emit_log(f"  • {line}")
                 self._write_action_log("stop_all", collected, 0 if res.ok else 1)
                 self.events.put(("action_done", {"action": "stop", "ok": res.ok, "code": res.code}))
+                if pending_bag_dir is not None:
+                    threading.Thread(
+                        target=self._watch_detached_bag_report,
+                        args=(pending_bag_dir,),
+                        name="panel-bag-watch",
+                        daemon=True,
+                    ).start()
             except Exception as exc:
                 collected.append(f"[EXCEPTION] {exc}")
                 self._emit_log(f"[停机异常] {exc}")
@@ -252,6 +342,17 @@ class PanelController:
 
         def _worker() -> None:
             collected: List[str] = [f"action=record_stop adopt_legacy={adopt_legacy}"]
+            rec_lease = self.store.load_recorder()
+            if rec_lease.bag_dir:
+                self.events.put(
+                    (
+                        "bag_report_pending",
+                        {
+                            "bag_dir": rec_lease.bag_dir,
+                            "report_path": str(Path(rec_lease.bag_dir) / "bag_check_report.json"),
+                        },
+                    )
+                )
             try:
                 self._emit_log("正在向受管录包发送 SIGINT 落盘并执行三栏自动体检...")
                 res: RecordActionResult = self.recorder_mgr.stop_recording(
@@ -591,6 +692,16 @@ class NavControlPanelApp:
         )
         self.col_anom_lbl.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(4, 0))
 
+        self.bag_report_path_lbl = tk.Label(
+            sec_rec,
+            text="最近验包报告: 无",
+            font=("Sans", 8),
+            fg="#475569",
+            bg="#f5f7fa",
+            anchor="w",
+        )
+        self.bag_report_path_lbl.pack(fill=tk.X, pady=(4, 0))
+
         # 5. Live streaming log & 3-column report panel
         sec_log = tk.LabelFrame(
             body,
@@ -674,6 +785,15 @@ class NavControlPanelApp:
             parts.append(f"外部未认领资源: {', '.join(unclaimed)}")
         self.live_detail_lbl.configure(text="  |  ".join(parts))
 
+    def _apply_bag_report_pending(self, info: Dict[str, Any], *, timed_out: bool = False) -> None:
+        tag = "后台验包中(请查落盘)" if timed_out else "验包中..."
+        fg, bg = ("#e65100", "#ffe0b2") if timed_out else ("#1565c0", "#e3f2fd")
+        self.col_file_lbl.configure(text=f"文件完整性: {tag}", fg=fg, bg=bg)
+        self.col_data_lbl.configure(text=f"数据可分析性: {tag}", fg=fg, bg=bg)
+        self.col_anom_lbl.configure(text=f"异常/风险快检: {tag}", fg=fg, bg=bg)
+        rpath = info.get("report_path") or info.get("bag_dir") or "未知"
+        self.bag_report_path_lbl.configure(text=f"后台验包报告路径: {rpath}")
+
     def _apply_bag_report(self, report: BagVerificationReport) -> None:
         f_fg, f_bg = _verdict_colors(report.file_integrity.verdict)
         d_fg, d_bg = _verdict_colors(report.data_analyzability.verdict)
@@ -686,6 +806,9 @@ class NavControlPanelApp:
         )
         self.col_anom_lbl.configure(
             text=f"异常/风险快检: {report.anomaly_scan.verdict}", fg=a_fg, bg=a_bg
+        )
+        self.bag_report_path_lbl.configure(
+            text=f"最近验包报告: {Path(report.bag_dir) / 'bag_check_report.json'}"
         )
 
     def _apply_busy(self, busy: Dict[str, bool]) -> None:
@@ -719,6 +842,10 @@ class NavControlPanelApp:
                     self._append_log(str(payload))
                 elif kind == "status":
                     self._apply_status(payload)
+                elif kind == "bag_report_pending":
+                    self._apply_bag_report_pending(payload, timed_out=False)
+                elif kind == "bag_report_pending_timeout":
+                    self._apply_bag_report_pending(payload, timed_out=True)
                 elif kind == "bag_report":
                     self._apply_bag_report(payload)
                 elif kind == "busy":
