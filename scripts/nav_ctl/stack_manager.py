@@ -26,7 +26,7 @@ from .models import (
     StopSafetyOutcome,
 )
 from .ros_probe import RosGraphSnapshot, RosProbe
-from .state_lock import StateStore, utc_now_iso
+from .state_lock import LockBusyError, StateStore, utc_now_iso
 from .system_adapters import (
     CommandRunner,
     DockerAdapter,
@@ -263,13 +263,19 @@ class StackManager:
                     "RESIDUAL_OWNED_RESOURCES",
                     "存在上次未完成清理的已认领资源，请先运行「一键停止」重试清理。",
                 )
-            if (cur.phase == "FAULT" or self.store.has_fault_latch()) and not clear_fault:
+            was_faulted = cur.phase == "FAULT" or self.store.has_fault_latch()
+            if was_faulted and not clear_fault:
                 return StackActionResult(
                     False,
                     "FAULT_LATCHED",
                     f"上一次运行存在未清除故障（{cur.fault_reason or '状态写盘或停控故障标记'}）。"
                     "请先运行一次「一键停止」确认环境干净（或传 --clear-fault）后再启动。",
                 )
+            # When explicitly recovering from a FAULT latch, advance stop_epoch FIRST so no pre-fault
+            # stale start ticket can ever resurrect after the fault latch is cleared!
+            if was_faulted and clear_fault:
+                cur.stop_epoch = int(cur.stop_epoch) + 1
+                expected_stop_epoch = cur.stop_epoch
             self.store.clear_stop_request()
             self.store.clear_fault_latch()
             my_run_id = uuid.uuid4().hex
@@ -575,24 +581,28 @@ class StackManager:
                 "预览模式：将进入 STOPPING → 等待启动阶段边界收敛 → 核验实例身份后取消目标并停用生命周期入口 → 验证 /cmd_vel 唯一连续零速 → 按实例 ID 拆栈 → 拆栈后后台独立通知录包收尾验包。",
             )
 
-        # Immediately assert stop flag AND increment monotonic stop_epoch BEFORE waiting on teardown_lock
-        # so any pre-preflight or unscheduled start thread is permanently invalidated even after IDLE!
-        self.store.bump_stop_epoch("user_stop")
+        # Immediately assert stop flag AND best-effort increment monotonic stop_epoch BEFORE waiting on teardown_lock.
+        # Catches BOTH OSError and LockBusyError so emergency stop NEVER aborts!
+        epoch_bumped, _, epoch_err = self.store.bump_stop_epoch("user_stop", blocking_timeout_s=0.4)
 
         try:
             with self.store.teardown_lock():
                 return self._execute_serialized_stop(
                     adopt_legacy=adopt_legacy,
                     clear_fault_on_clean=clear_fault_on_clean,
+                    epoch_already_bumped=epoch_bumped,
+                    epoch_bump_err=epoch_err,
                     progress_cb=progress_cb,
                 )
-        except OSError as exc:
-            # Even if teardown_lock file cannot be opened/locked (e.g. ENOSPC), NEVER abort stop!
-            self.store.mark_fault_latch(f"teardown_lock_oserror:{exc}")
+        except (OSError, LockBusyError) as exc:
+            # Even if teardown_lock cannot be opened/locked (ENOSPC or lock contention), NEVER abort stop!
+            self.store.mark_fault_latch(f"teardown_lock_error:{exc}")
             return self._execute_serialized_stop(
                 adopt_legacy=adopt_legacy,
                 clear_fault_on_clean=clear_fault_on_clean,
-                pre_fault=f"获取停栈锁失败（可能状态盘异常，仍继续执行有界停控拆栈）：{exc}",
+                epoch_already_bumped=epoch_bumped,
+                epoch_bump_err=epoch_err,
+                pre_fault=f"获取停栈锁失败（仍继续执行有界停控拆栈）：{exc}",
                 progress_cb=progress_cb,
             )
 
@@ -601,6 +611,8 @@ class StackManager:
         *,
         adopt_legacy: bool,
         clear_fault_on_clean: bool,
+        epoch_already_bumped: bool = False,
+        epoch_bump_err: str = "",
         pre_fault: Optional[str] = None,
         progress_cb: Optional[Callable[[str], None]] = None,
     ) -> StackActionResult:
@@ -619,6 +631,9 @@ class StackManager:
         fault_reasons: List[str] = []
         if pre_fault:
             fault_reasons.append(pre_fault)
+        epoch_persisted = bool(epoch_already_bumped)
+        if not epoch_persisted and epoch_bump_err:
+            details.append(f"初始递增 stop_epoch 未立即落盘（将在后续短锁阶段重试）：{epoch_bump_err}")
 
         state = self.store.load()
         prev_fault = state.fault_reason
@@ -642,13 +657,15 @@ class StackManager:
                 state.owned.started_elevation_container = True
                 state.owned.elevation_container_token = d_tok
 
-        # Write STOPPING best-effort: ENOSPC or read-only FS MUST NOT abort safety stop or teardown!
+        # Write STOPPING best-effort: ENOSPC or LockBusyError MUST NOT abort safety stop or teardown!
         try:
-            with self.store.short_lock():
+            with self.store.short_lock(blocking_timeout_s=0.6):
                 live_st = self.store.load()
                 prev_fault = live_st.fault_reason
                 live_st.phase = "STOPPING"
                 live_st.run_id = None
+                if not epoch_persisted:
+                    live_st.stop_epoch = int(live_st.stop_epoch) + 1
                 if adopt_legacy:
                     if state.owned.nav_tmux_session:
                         live_st.owned.nav_tmux_session = state.owned.nav_tmux_session
@@ -661,8 +678,9 @@ class StackManager:
                         live_st.owned.elevation_container_token = state.owned.elevation_container_token
                 state = live_st
                 self.store.save(state)
-        except OSError as exc:
-            self.store.mark_fault_latch(f"enospc_stopping_write:{exc}")
+                epoch_persisted = True
+        except (OSError, LockBusyError) as exc:
+            self.store.mark_fault_latch(f"stopping_write_failed:{exc}")
             fault_reasons.append(f"写入 STOPPING 状态失败（仍继续执行有界停控与拆栈）：{exc}")
 
         # Wait boundedly for any in-flight external start command to finish spawning before teardown!
@@ -685,13 +703,16 @@ class StackManager:
         #   MUST self-clean its own newly created token (even while stop() is still in STOPPING!).
         cur_after_join = self.store.load()
         try:
-            with self.store.short_lock():
+            with self.store.short_lock(blocking_timeout_s=0.6):
                 cur_after_join = self.store.load()
                 if cur_after_join.in_flight_stage:
                     cur_after_join.in_flight_handoff_open = False
+                    if not epoch_persisted:
+                        cur_after_join.stop_epoch = int(cur_after_join.stop_epoch) + 1
                     self.store.save(cur_after_join)
-        except OSError as exc:
-            self.store.mark_fault_latch(f"enospc_close_handoff:{exc}")
+                    epoch_persisted = True
+        except (OSError, LockBusyError) as exc:
+            self.store.mark_fault_latch(f"close_handoff_failed:{exc}")
             fault_reasons.append(f"关闭交接门闸写盘失败：{exc}")
 
         if cur_after_join.in_flight_stage:
@@ -937,9 +958,13 @@ class StackManager:
             fault_reasons or remaining_owned.any_claimed() or unresolved_inflight_stage
         )
         try:
-            with self.store.short_lock():
+            with self.store.short_lock(blocking_timeout_s=0.6):
                 final_state = self.store.load()
                 final_state.run_id = None
+                # Guarantee monotonic stop_epoch advance is durably persisted BEFORE reporting STOPPED
+                # (covers transient ENOSPC/LockBusyError during initial bump_stop_epoch)!
+                if not epoch_persisted:
+                    final_state.stop_epoch = int(final_state.stop_epoch) + 1
 
                 # Preserve any failed-cleanup token that `_self_clean_late_spawn` wrote after the handoff gate closed!
                 merged_owned = OwnedResources(**remaining_owned.__dict__)
@@ -996,12 +1021,15 @@ class StackManager:
                     final_state.profile = None
                     final_state.fault_reason = None if clear_fault_on_clean else prev_fault
                 self.store.save(final_state)
+                epoch_persisted = True
                 if not has_faults:
                     self.store.clear_fault_latch()
                 self.store.clear_stop_request()
-        except OSError as exc:
-            self.store.mark_fault_latch(f"enospc_final_save:{exc}")
+        except (OSError, LockBusyError) as exc:
+            self.store.mark_fault_latch(f"final_save_failed:{exc}")
             self.store.clear_stop_request()
+            if not epoch_persisted:
+                fault_reasons.append(f"未能持久化新 stop_epoch（旧启动票据防复活依赖故障锁存阻断）：{exc}")
             fault_reasons.append(f"保存最终状态文件失败（已写入故障锁存阻止盲目重启）：{exc}")
             has_faults = True
 

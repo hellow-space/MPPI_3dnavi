@@ -2124,10 +2124,42 @@ class NavCtlUnitTest(unittest.TestCase):
         )
         self.assertEqual(len(list(desk.glob("*.desktop"))), 6)
 
+        # P2 Regression: when `gio` fails (no desktop trust write), installer MUST preserve
+        # `03-stop-all-navigation.desktop` as fallback safety icon while installing the new panel!
+        fake_bin_fail = self.tmp_path / "bin_gio_fail"
+        fake_bin_fail.mkdir()
+        (fake_bin_fail / "gio").write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+        (fake_bin_fail / "gio").chmod(0o755)
+        env_gio_fail = os.environ.copy()
+        env_gio_fail["PATH"] = f"{fake_bin_fail}:{env_gio_fail.get('PATH', '')}"
+
+        res_gio_fail = subprocess.run(
+            ["/bin/bash", str(installer), "--desktop-dir", str(desk)],
+            capture_output=True,
+            text=True,
+            env=env_gio_fail,
+            check=False,
+        )
+        self.assertEqual(res_gio_fail.returncode, 0, res_gio_fail.stderr)
+        files_fail = sorted(p.name for p in desk.glob("*.desktop"))
+        self.assertEqual(
+            files_fail,
+            ["03-stop-all-navigation.desktop", "MPPI-Navigation-Control-Panel.desktop"],
+        )
+
+        # When `gio` succeeds (desktop session trusted write OK), all legacy icons including 03 are pruned!
+        fake_bin_ok = self.tmp_path / "bin_gio_ok"
+        fake_bin_ok.mkdir()
+        (fake_bin_ok / "gio").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        (fake_bin_ok / "gio").chmod(0o755)
+        env_gio_ok = os.environ.copy()
+        env_gio_ok["PATH"] = f"{fake_bin_ok}:{env_gio_ok.get('PATH', '')}"
+
         res = subprocess.run(
             ["/bin/bash", str(installer), "--desktop-dir", str(desk)],
             capture_output=True,
             text=True,
+            env=env_gio_ok,
             check=False,
         )
         self.assertEqual(res.returncode, 0, res.stderr)
@@ -2472,6 +2504,200 @@ class NavCtlUnitTest(unittest.TestCase):
         self.assertIsNotNone(start_ev2)
         self.assertTrue(start_ev2["ok"])
         self.assertEqual(self.store.load().phase, "READY")
+
+    def test_stop_under_held_transition_lock_and_transient_enospc_epoch_bump(self) -> None:
+        """P1 Round-2 Fault Injection Regression:
+        1. Real flock holding transition.lock: PanelController.trigger_stop returns fast (<0.5s), NEVER drops stop,
+           still tears down all 3 resources, and latches fault (no fake success).
+        2. Transient ENOSPC on initial bump_stop_epoch only: stop STILL persists advanced stop_epoch before STOPPED,
+           invalidating preflight-paused stale start; new explicit start succeeds.
+        3. Persistent ENOSPC during stop + recovery via clear_fault=True advances stop_epoch so pre-fault start stays dead.
+        """
+        import errno
+        import fcntl
+        from nav_ctl.panel_ui import PanelController
+
+        runner = FakeSystemRunner()
+        probe = FakeRosProbe(runner)
+        rec = BagRecorderManager(PROJECT_ROOT, self.store, runner=runner, ros_probe=probe, min_free_gb=0.1)
+        mgr = StackManager(
+            PROJECT_ROOT,
+            self.store,
+            runner=runner,
+            ros_probe=probe,
+            recorder_mgr=rec,
+            livo_dir=self.livo_dir,
+            nav_stop_grace_s=0.15,
+            livo_stop_grace_s=0.15,
+            livo_pane_stagger_s=0.0,
+        )
+        ctrl = PanelController(
+            PROJECT_ROOT,
+            self.store,
+            stack_mgr=mgr,
+            recorder_mgr=rec,
+            livo_wait_s=0.0,
+            elevation_wait_s=0.0,
+            readiness_timeout_s=3.0,
+        )
+
+        # --- Subtest 1: Real flock holding transition.lock on a READY stack ---
+        r0 = mgr.start("height_obstacle", livo_wait_s=0.0, elevation_wait_s=0.0, readiness_timeout_s=3.0)
+        self.assertTrue(r0.ok, r0.message)
+        self.assertEqual(self.store.load().phase, "READY")
+
+        lock_fd = os.open(str(self.store.lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            t_click = time.monotonic()
+            ret = ctrl.trigger_stop()
+            click_dt = time.monotonic() - t_click
+            self.assertTrue(ret)
+            self.assertLess(click_dt, 0.5, f"UI trigger_stop blocked {click_dt:.2f}s on held transition.lock!")
+
+            stop_done = None
+            dl = time.monotonic() + 6.0
+            while time.monotonic() < dl and stop_done is None:
+                try:
+                    k, p = ctrl.events.get(timeout=0.05)
+                    if k == "action_done" and p.get("action") == "stop":
+                        stop_done = p
+                except Exception:
+                    pass
+            self.assertIsNotNone(stop_done, "panel-stop-priority thread never finished under held transition.lock!")
+            # All 3 managed resources MUST be torn down despite held lock!
+            self.assertEqual(runner.tmux_sessions, {})
+            self.assertEqual(runner.docker_running, {})
+            # Must NOT swallow lock fault into fake success!
+            self.assertFalse(stop_done["ok"])
+            self.assertEqual(stop_done["code"], "STOP_COMPLETED_WITH_FAULT")
+            self.assertTrue(self.store.has_fault_latch())
+        finally:
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            finally:
+                os.close(lock_fd)
+
+        # Clean recovery stop after lock release -> advances stop_epoch & returns IDLE, then new start works!
+        ep_before_rec = self.store.load().stop_epoch
+        r_rec = mgr.stop()
+        self.assertTrue(r_rec.ok, r_rec.message)
+        self.assertGreater(self.store.load().stop_epoch, ep_before_rec)
+        self.assertEqual(self.store.load().phase, "IDLE")
+        r_after_rec = mgr.start("height_obstacle", livo_wait_s=0.0, elevation_wait_s=0.0, readiness_timeout_s=3.0)
+        self.assertTrue(r_after_rec.ok, r_after_rec.message)
+        self.assertTrue(mgr.stop().ok)
+
+        # --- Subtest 2: Transient ENOSPC ONLY on initial bump_stop_epoch save ---
+        entered_pre = threading.Event()
+        release_pre = threading.Event()
+        orig_detect = mgr._detect_live_conflicts
+
+        def _gated_detect():
+            entered_pre.set()
+            release_pre.wait(timeout=5.0)
+            return orig_detect()
+
+        mgr._detect_live_conflicts = _gated_detect  # type: ignore[method-assign]
+        stale_out: Dict[str, Any] = {}
+        th = threading.Thread(
+            target=lambda: stale_out.setdefault(
+                "res",
+                mgr.start("height_obstacle", livo_wait_s=0.0, elevation_wait_s=0.0, readiness_timeout_s=3.0),
+            )
+        )
+        th.start()
+        self.assertTrue(entered_pre.wait(timeout=3.0))
+
+        ep_pre = self.store.load().stop_epoch
+        orig_save = self.store.save
+        save_calls = {"n": 0}
+
+        def _fail_first_save_enospc(state_obj):
+            save_calls["n"] += 1
+            if save_calls["n"] == 1:
+                raise OSError(errno.ENOSPC, "No space left on device")
+            return orig_save(state_obj)
+
+        self.store.save = _fail_first_save_enospc  # type: ignore[method-assign]
+        try:
+            res_stop_t = mgr.stop()
+        finally:
+            self.store.save = orig_save  # type: ignore[method-assign]
+
+        self.assertTrue(res_stop_t.ok, res_stop_t.message)
+        self.assertEqual(self.store.load().phase, "IDLE")
+        # stop_epoch MUST have been persisted to ep_pre + 1 even though initial bump_stop_epoch hit ENOSPC!
+        self.assertGreater(self.store.load().stop_epoch, ep_pre)
+
+        release_pre.set()
+        th.join(timeout=5.0)
+        self.assertFalse(stale_out["res"].ok)
+        self.assertEqual(stale_out["res"].code, "INTERRUPTED_BY_STOP")
+        self.assertEqual(runner.tmux_sessions, {})
+        self.assertEqual(runner.docker_running, {})
+
+        # Restore preflight & verify a NEW explicit start succeeds!
+        mgr._detect_live_conflicts = orig_detect  # type: ignore[method-assign]
+        r_new2 = mgr.start("height_obstacle", livo_wait_s=0.0, elevation_wait_s=0.0, readiness_timeout_s=3.0)
+        self.assertTrue(r_new2.ok, r_new2.message)
+        self.assertTrue(mgr.stop().ok)
+
+        # --- Subtest 3: Persistent ENOSPC during stop + recovery via start(clear_fault=True) advances stop_epoch ---
+        entered_pre3 = threading.Event()
+        release_pre3 = threading.Event()
+
+        def _gated_detect3():
+            entered_pre3.set()
+            release_pre3.wait(timeout=5.0)
+            return orig_detect()
+
+        mgr._detect_live_conflicts = _gated_detect3  # type: ignore[method-assign]
+        stale_out3: Dict[str, Any] = {}
+        th3 = threading.Thread(
+            target=lambda: stale_out3.setdefault(
+                "res",
+                mgr.start("height_obstacle", livo_wait_s=0.0, elevation_wait_s=0.0, readiness_timeout_s=3.0),
+            )
+        )
+        th3.start()
+        self.assertTrue(entered_pre3.wait(timeout=3.0))
+
+        ep_pre3 = self.store.load().stop_epoch
+
+        def _always_enospc(_state_obj):
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+        self.store.save = _always_enospc  # type: ignore[method-assign]
+        try:
+            res_stop_enospc = mgr.stop()
+        finally:
+            self.store.save = orig_save  # type: ignore[method-assign]
+
+        self.assertFalse(res_stop_enospc.ok)
+        self.assertEqual(res_stop_enospc.code, "STOP_COMPLETED_WITH_FAULT")
+        self.assertTrue(self.store.has_fault_latch())
+
+        # Storage recovers -> explicit recovery via start(clear_fault=True) advances stop_epoch!
+        mgr._detect_live_conflicts = orig_detect  # type: ignore[method-assign]
+        r_cf = mgr.start(
+            "height_obstacle",
+            clear_fault=True,
+            livo_wait_s=0.0,
+            elevation_wait_s=0.0,
+            readiness_timeout_s=3.0,
+        )
+        self.assertTrue(r_cf.ok, r_cf.message)
+        self.assertGreater(self.store.load().stop_epoch, ep_pre3)
+        self.assertTrue(mgr.stop().ok)
+
+        # Now release pre-fault stale start -> MUST STILL be rejected (ticket_epoch == ep_pre3 < current stop_epoch)!
+        release_pre3.set()
+        th3.join(timeout=5.0)
+        self.assertFalse(stale_out3["res"].ok)
+        self.assertEqual(stale_out3["res"].code, "INTERRUPTED_BY_STOP")
+        self.assertEqual(runner.tmux_sessions, {})
+        self.assertEqual(runner.docker_running, {})
 
     def test_isolated_domain_lifecycle_deactivate_already_inactive_and_autostart_race(self) -> None:
         """Real ROS 2 test (ROS_DOMAIN_ID=95): terminal finalized seal, late activation INSIDE zero-vel window, and unsealed mid-start separation!"""

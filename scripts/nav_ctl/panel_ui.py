@@ -56,6 +56,7 @@ class PanelController:
         self._lock = threading.Lock()
         self._start_busy = False
         self._stop_active_count = 0
+        self._ui_stop_seq = 0  # Non-blocking in-process monotonic stop sequence (never waits on file lock!)
         self._rec_busy = False
         self._status_busy = False
 
@@ -117,10 +118,12 @@ class PanelController:
                 self._emit_log("已有启动流程正在执行，请勿重复点击；如需中止请直接点击「一键停止」。")
                 return False
             self._start_busy = True
+            ui_stop_seq_at_submit = self._ui_stop_seq
         self._emit_busy()
 
         # Synchronously capture monotonic stop_epoch ticket BEFORE spawning worker thread!
-        # Any subsequent `trigger_stop()` immediately bumps stop_epoch so even an unscheduled
+        # Any subsequent `trigger_stop()` immediately increments `_ui_stop_seq` (non-blocking) AND
+        # raises stop_flag / bumps stop_epoch in its priority thread, so even an unscheduled
         # start thread can NEVER run after STOP finishes.
         try:
             ok_ticket, ticket_epoch, ticket_msg = self.store.capture_start_ticket()
@@ -150,6 +153,18 @@ class PanelController:
                 self._emit_log(msg)
 
             try:
+                with self._lock:
+                    ui_aborted = self._ui_stop_seq != ui_stop_seq_at_submit
+                if ui_aborted:
+                    msg = "启动线程调度前已收到面板「一键停止」请求，已取消且未触碰任何资源。"
+                    collected.append(f"[ERROR] (INTERRUPTED_BY_STOP) {msg}")
+                    self._emit_log(f"[INTERRUPTED_BY_STOP] {msg}")
+                    self._write_action_log(f"start_{profile}", collected, 1)
+                    self.events.put(
+                        ("action_done", {"action": "start", "ok": False, "code": "INTERRUPTED_BY_STOP"})
+                    )
+                    return
+
                 _progress(f"开始启动 {PROFILES[profile].label if profile in PROFILES else profile}...")
                 res: StackActionResult = self.stack_mgr.start(
                     profile,
@@ -226,13 +241,15 @@ class PanelController:
         self._emit_log(f"[后台自动验包] 仍在运行或超时未落盘，请稍后查看：{report_path}")
 
     def trigger_stop(self, *, adopt_legacy: bool = False) -> bool:
-        """Highest-priority independent stop thread: NEVER queued behind start, status, or bag verify!"""
-        # Synchronously bump monotonic stop_epoch BEFORE spawning worker thread so ANY previously
-        # submitted (even unscheduled!) `trigger_start()` is invalidated immediately!
-        self.store.bump_stop_epoch("panel_stop")
-
+        """Highest-priority independent stop thread: NEVER blocks Tk click callback or throws on lock contention!"""
+        # Non-blocking immediate invalidation on the UI thread (ZERO file-lock wait -> returns in <1ms!):
+        # - `_ui_stop_seq` immediately invalidates any unscheduled `panel-start` thread in this process
+        # - `request_stop()` best-effort raises disk flag without acquiring `short_lock()`
+        # - `StackManager.stop()` handles monotonic `stop_epoch` bump + lock/ENOSPC fault handling on the priority thread!
         with self._lock:
+            self._ui_stop_seq += 1
             self._stop_active_count += 1
+        self.store.request_stop("panel_stop")
         self._emit_busy()
 
         # Check if a managed recording is active so UI immediately clears stale previous-bag verdict to "验包中"

@@ -210,21 +210,24 @@ class StateStore:
                 )
             return True, cur.stop_epoch, ""
 
-    def bump_stop_epoch(self, reason: str = "user_stop") -> int:
-        """Immediately raise stop flag AND atomically increment monotonic stop_epoch under short_lock().
+    def bump_stop_epoch(
+        self, reason: str = "user_stop", *, blocking_timeout_s: float = 0.5
+    ) -> tuple[bool, int, str]:
+        """Immediately raise stop flag AND best-effort increment monotonic stop_epoch under short_lock().
 
-        Best-effort under ENOSPC/OSError: never blocks or raises during emergency stop!
+        Catches BOTH OSError (e.g. ENOSPC) and LockBusyError so emergency stop NEVER aborts or throws!
+        Returns `(persisted, new_epoch, err_msg)`. Callers MUST NOT treat `persisted=False` as clean.
         """
         self.request_stop(reason)
         try:
-            with self.short_lock():
+            with self.short_lock(blocking_timeout_s=blocking_timeout_s):
                 cur = self.load()
                 cur.stop_epoch = int(cur.stop_epoch) + 1
                 self.save(cur)
-                return cur.stop_epoch
-        except OSError as exc:
+                return True, cur.stop_epoch, ""
+        except (OSError, LockBusyError) as exc:
             self.mark_fault_latch(f"stop_epoch_bump_failed:{exc}")
-            return -1
+            return False, -1, str(exc)
 
     def mark_fault_latch(self, reason: str = "state_write_failed") -> None:
         """Zero-byte fallback fault marker that survives ENOSPC when JSON state cannot be written."""

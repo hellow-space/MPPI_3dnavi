@@ -8,10 +8,11 @@ DEFAULT_PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 DESKTOP_DIR=""
 PROJECT_ROOT="${DEFAULT_PROJECT_ROOT}"
 UNINSTALL=false
+FORCE_REMOVE_LEGACY=false
 
 usage() {
     cat >&2 <<EOF
-用法: $0 [--desktop-dir <目录>] [--project-root <项目根目录>] [--uninstall]
+用法: $0 [--desktop-dir <目录>] [--project-root <项目根目录>] [--force-remove-legacy] [--uninstall]
 EOF
     exit 2
 }
@@ -27,6 +28,10 @@ while (( $# > 0 )); do
             (( $# >= 2 )) || usage
             PROJECT_ROOT="$(cd "$2" && pwd)"
             shift 2
+            ;;
+        --force-remove-legacy)
+            FORCE_REMOVE_LEGACY=true
+            shift
             ;;
         --uninstall)
             UNINSTALL=true
@@ -139,14 +144,23 @@ else
     GIO_WARN=1
 fi
 
-# 新面板图标安装并校验成功后，再清理旧版 6 个分散图标避免桌面冗余
+# 清理旧版分散图标：
+# - 若 gio metadata::trusted 写入成功（桌面会话已授权可直接双击启动）或显式指定 --force-remove-legacy，
+#   则清理全部 6 个旧图标，只留单一控制面板图标；
+# - 若 gio 不可用/写入失败（尚未确认新面板能在当前桌面直接打开），保留 03-stop-all-navigation.desktop
+#   作为备用全停入口，避免在确认新图标可启动前撤掉原有紧急停止入口！
 for fname in "${LEGACY_SHORTCUTS[@]}"; do
+    if (( GIO_WARN )) && ! "${FORCE_REMOVE_LEGACY}" && [[ "${fname}" == "03-stop-all-navigation.desktop" ]]; then
+        continue
+    fi
     rm -f "${TARGET_DESKTOP}/${fname}"
 done
 
 echo "已安装单窗口控制面板图标到: ${PANEL_PATH}"
-echo "（已同步清理旧版 6 个分散桌面图标；2D 启动按钮在冷启动验收前保持面板内灰显禁用。）"
-if (( GIO_WARN )); then
+if (( GIO_WARN )) && ! "${FORCE_REMOVE_LEGACY}"; then
     echo "提示：当前会话无桌面 DBus/GVFS 上下文，gio metadata::trusted 未能自动写入。" >&2
-    echo "      首次在 Jetson 桌面双击图标时，请右键图标选择「允许启动 (Allow Launching)」，或在桌面终端重跑本脚本。" >&2
+    echo "      已保留 03-stop-all-navigation.desktop 作为备用全停入口；请在桌面右键新面板图标选择「允许启动」并确认可正常打开后，" >&2
+    echo "      在桌面终端重跑本脚本（或传 --force-remove-legacy）移除备用旧图标。" >&2
+else
+    echo "（已同步清理旧版 6 个分散桌面图标；2D 启动按钮在冷启动验收前保持面板内灰显禁用。）"
 fi
