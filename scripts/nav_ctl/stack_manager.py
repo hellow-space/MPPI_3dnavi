@@ -1001,6 +1001,7 @@ class StackManager:
                 self.store.clear_stop_request()
         except OSError as exc:
             self.store.mark_fault_latch(f"enospc_final_save:{exc}")
+            self.store.clear_stop_request()
             fault_reasons.append(f"保存最终状态文件失败（已写入故障锁存阻止盲目重启）：{exc}")
             has_faults = True
 
