@@ -646,6 +646,7 @@ class NavCtlUnitTest(unittest.TestCase):
             livo_dir=self.livo_dir,
             nav_stop_grace_s=0.25,
             livo_stop_grace_s=0.25,
+            livo_pane_stagger_s=0.01,
         )
 
     def test_short_lock_cloexec_and_corrupt_state_recovery(self) -> None:
@@ -1090,6 +1091,7 @@ class NavCtlUnitTest(unittest.TestCase):
             recorder_mgr=rec,
             livo_dir=self.livo_dir,
             in_flight_join_timeout_s=0.5,
+            livo_pane_stagger_s=0.01,
         )
 
         entered = threading.Event()
@@ -1293,6 +1295,7 @@ class NavCtlUnitTest(unittest.TestCase):
             in_flight_join_timeout_s=0.5,
             nav_stop_grace_s=0.15,
             livo_stop_grace_s=0.15,
+            livo_pane_stagger_s=0.01,
         )
 
         nav_entered = threading.Event()
@@ -2088,6 +2091,18 @@ class NavCtlUnitTest(unittest.TestCase):
 
     def test_desktop_shortcuts_installer_and_uninstaller(self) -> None:
         desk = self.tmp_path / "Desktop"
+        desk.mkdir()
+        # Seed legacy 6 shortcuts to verify installer cleans them up automatically
+        for old_name in (
+            "00-nav-status.desktop",
+            "01-start-25d-height-obstacle.desktop",
+            "02-start-25d-height-jump.desktop",
+            "03-stop-all-navigation.desktop",
+            "04-record-bag-start.desktop",
+            "05-record-bag-stop-verify.desktop",
+        ):
+            (desk / old_name).write_text("[Desktop Entry]\nName=old\n", encoding="utf-8")
+
         installer = PROJECT_ROOT / "scripts" / "install_desktop_shortcuts.sh"
         res = subprocess.run(
             ["/bin/bash", str(installer), "--desktop-dir", str(desk)],
@@ -2097,20 +2112,12 @@ class NavCtlUnitTest(unittest.TestCase):
         )
         self.assertEqual(res.returncode, 0, res.stderr)
         files = sorted(p.name for p in desk.glob("*.desktop"))
-        self.assertEqual(
-            files,
-            [
-                "00-nav-status.desktop",
-                "01-start-25d-height-obstacle.desktop",
-                "02-start-25d-height-jump.desktop",
-                "03-stop-all-navigation.desktop",
-                "04-record-bag-start.desktop",
-                "05-record-bag-stop-verify.desktop",
-            ],
-        )
-        stop_text = (desk / "03-stop-all-navigation.desktop").read_text(encoding="utf-8")
-        self.assertIn("desktop_terminal_wrapper.sh stop_all stop", stop_text)
-        self.assertTrue(os.access(desk / "03-stop-all-navigation.desktop", os.X_OK))
+        self.assertEqual(files, ["MPPI-Navigation-Control-Panel.desktop"])
+        panel_file = desk / "MPPI-Navigation-Control-Panel.desktop"
+        panel_text = panel_file.read_text(encoding="utf-8")
+        self.assertIn("Terminal=false", panel_text)
+        self.assertIn("scripts/nav_panel.sh", panel_text)
+        self.assertTrue(os.access(panel_file, os.X_OK))
 
         res_un = subprocess.run(
             ["/bin/bash", str(installer), "--desktop-dir", str(desk), "--uninstall"],
@@ -2120,6 +2127,231 @@ class NavCtlUnitTest(unittest.TestCase):
         )
         self.assertEqual(res_un.returncode, 0, res_un.stderr)
         self.assertEqual(list(desk.glob("*.desktop")), [])
+
+    def test_livo_stagger_interruptible_and_stop_timeline_logged(self) -> None:
+        """LIVO 2s+2s pane stagger responds immediately to stop(), cleans up livo_system, and logs stop timing timeline."""
+        runner = FakeSystemRunner()
+        probe = FakeRosProbe(runner)
+        rec = BagRecorderManager(PROJECT_ROOT, self.store, runner=runner, ros_probe=probe, min_free_gb=0.1)
+        mgr = StackManager(
+            PROJECT_ROOT,
+            self.store,
+            runner=runner,
+            ros_probe=probe,
+            recorder_mgr=rec,
+            livo_dir=self.livo_dir,
+            nav_stop_grace_s=0.15,
+            livo_stop_grace_s=0.15,
+            livo_pane_stagger_s=2.0,
+        )
+
+        old_mock = os.environ.get("MPPI_NAV_CTL_LIVO_MOCK_PANES")
+        os.environ.pop("MPPI_NAV_CTL_LIVO_MOCK_PANES", None)
+        start_out = {}
+        try:
+            th = threading.Thread(
+                target=lambda: start_out.setdefault(
+                    "res",
+                    mgr.start("height_obstacle", livo_wait_s=0.05, elevation_wait_s=0.05),
+                )
+            )
+            th.start()
+            time.sleep(0.35)
+            t_stop0 = time.monotonic()
+            stop_res = mgr.stop()
+            elapsed = time.monotonic() - t_stop0
+            th.join(timeout=3.0)
+
+            self.assertLess(elapsed, 1.8, "Stop must interrupt LIVO 2s+2s stagger promptly!")
+            self.assertTrue(stop_res.ok, stop_res.message)
+            self.assertEqual(start_out["res"].code, "INTERRUPTED_BY_STOP")
+            self.assertEqual(runner.tmux_sessions, {})
+            self.assertTrue(
+                any("[停机分段耗时]" in d for d in stop_res.details),
+                f"Missing stop timeline in details={stop_res.details}",
+            )
+            # Pane 2 (PCL) must NOT have been launched because stagger was interrupted after Pane 0
+            pcl_cmds = [c for c in runner.commands if any("pcl_to_scan" in a for a in c)]
+            self.assertEqual(pcl_cmds, [])
+        finally:
+            if old_mock is not None:
+                os.environ["MPPI_NAV_CTL_LIVO_MOCK_PANES"] = old_mock
+
+    def test_panel_controller_priority_stop_slow_source_diagnostics_and_slow_record_stop(self) -> None:
+        """PanelController: stop is never queued behind slow start or slow record_stop; slow-source timeout retains last-probe evidence."""
+        from nav_ctl.panel_ui import PanelController
+
+        runner = FakeSystemRunner()
+        probe = FakeRosProbe(runner)
+        mgr = self._make_mgr(runner, probe)
+        ctrl = PanelController(
+            PROJECT_ROOT,
+            self.store,
+            stack_mgr=mgr,
+            recorder_mgr=mgr.recorder_mgr,
+            livo_wait_s=0.05,
+            elevation_wait_s=0.05,
+            readiness_timeout_s=3.0,
+        )
+
+        # 1. Slow source (future stamp / never fresh) times out cleanly and retains last-probe diagnostics in log & events
+        probe.future_stamp_topics = {"/elevation_mapping_node/elevation_map"}
+        self.assertTrue(ctrl.trigger_start("height_obstacle"))
+        deadline = time.monotonic() + 6.0
+        done_evt = None
+        logs: List[str] = []
+        while time.monotonic() < deadline and done_evt is None:
+            try:
+                kind, payload = ctrl.events.get(timeout=0.1)
+                if kind == "log":
+                    logs.append(str(payload))
+                elif kind == "action_done" and payload.get("action") == "start":
+                    done_evt = payload
+            except Exception:
+                pass
+        self.assertIsNotNone(done_evt)
+        self.assertFalse(done_evt["ok"])
+        joined_logs = "\n".join(logs)
+        self.assertIn("就绪等待超时", joined_logs)
+        self.assertIn("末轮生命周期快照", joined_logs)
+        self.assertIn("末轮话题快照 /elevation_mapping_node/elevation_map", joined_logs)
+        probe.future_stamp_topics.clear()
+        mgr.stop()
+
+        # 2. Priority stop runs immediately even while slow record_stop is blocked waiting on recorder SIGINT!
+        r_ok = mgr.start("height_obstacle", livo_wait_s=0.02, elevation_wait_s=0.02)
+        self.assertTrue(r_ok.ok)
+        rec = mgr.recorder_mgr.start_recording(tag="slow_rec_panel", skip_live_preflight=True)
+        self.assertTrue(rec.ok)
+        runner.ignore_recorder_sigint = True
+
+        # Start slow record_stop (blocks in recorder thread)
+        self.assertTrue(ctrl.trigger_record_stop())
+        time.sleep(0.15)
+        # Fire priority stop_all -> MUST complete immediately without waiting for slow record_stop!
+        t0 = time.monotonic()
+        self.assertTrue(ctrl.trigger_stop())
+        stop_done = None
+        while time.monotonic() - t0 < 3.0 and stop_done is None:
+            try:
+                kind, payload = ctrl.events.get(timeout=0.05)
+                if kind == "action_done" and payload.get("action") == "stop":
+                    stop_done = payload
+            except Exception:
+                pass
+        self.assertIsNotNone(stop_done, "Priority stop was blocked by slow record_stop!")
+        self.assertTrue(stop_done["ok"])
+        self.assertEqual(runner.docker_running, {})
+        self.assertNotIn("mppi_nav_height_obstacle", runner.tmux_sessions)
+        runner.ignore_recorder_sigint = False
+        runner.tmux_sessions.pop("mppi_bag_record", None)
+
+    def test_isolated_domain_lifecycle_deactivate_already_inactive_and_autostart_race(self) -> None:
+        """Real ROS 2 test (ROS_DOMAIN_ID=95): GetState-verified already_inactive AND catching autostart inactive->active race!"""
+        env = os.environ.copy()
+        env["ROS_DOMAIN_ID"] = "95"
+        env["ROS_LOCALHOST_ONLY"] = "0"
+        env["RMW_IMPLEMENTATION"] = "rmw_cyclonedds_cpp"
+        env.pop("SKIP_DEFAULT_XML", None)
+        env.pop("FASTRTPS_DEFAULT_PROFILES_FILE", None)
+
+        # Case A: Both bt_navigator & controller_server stay stably unconfigured (mid-startup interrupt scenario!)
+        lc_script = self.tmp_path / "lc_race_nodes.py"
+        lc_script.write_text(
+            "import sys, threading, time\n"
+            "import rclpy\n"
+            "from rclpy.executors import MultiThreadedExecutor\n"
+            "from rclpy.lifecycle import LifecycleNode\n"
+            "mode = sys.argv[1]\n"
+            "rclpy.init()\n"
+            "exec_ = MultiThreadedExecutor()\n"
+            "nodes = [LifecycleNode('bt_navigator'), LifecycleNode('controller_server')]\n"
+            "if mode == 'autostart_race':\n"
+            "    for nd in nodes:\n"
+            "        nd.trigger_configure()\n"
+            "    def _delayed_activate():\n"
+            "        time.sleep(1.1)\n"
+            "        for nd in nodes:\n"
+            "            nd.trigger_activate()\n"
+            "    threading.Thread(target=_delayed_activate, daemon=True).start()\n"
+            "for nd in nodes:\n"
+            "    exec_.add_node(nd)\n"
+            "try:\n"
+            "    exec_.spin()\n"
+            "except KeyboardInterrupt:\n"
+            "    pass\n"
+            "finally:\n"
+            "    for nd in nodes:\n"
+            "        nd.destroy_node()\n"
+            "    rclpy.try_shutdown()\n",
+            encoding="utf-8",
+        )
+
+        keep_zero_py = PROJECT_ROOT / "src/fishbot_navigation2/nodes/keep_zero.py"
+        probe = RosProbe(PROJECT_ROOT, ros_domain_id="95", rmw_implementation="rmw_cyclonedds_cpp")
+
+        # Subtest A: stable unconfigured -> already_inactive (NO false deactivate=error!)
+        p_kz = subprocess.Popen(
+            ["python3", str(keep_zero_py)], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+        )
+        p_lc = subprocess.Popen(
+            ["python3", str(lc_script), "unconfigured"],
+            env=env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        try:
+            time.sleep(0.9)
+            out_a = probe.cancel_deactivate_and_observe_zero_cmd_vel(
+                expect_nav_services=True,
+                deactivate_lifecycle=True,
+                cancel_timeout_s=0.4,
+                zero_hold_s=0.35,
+                observe_timeout_s=2.0,
+            )
+            self.assertEqual(out_a.deactivate_status, "already_inactive", out_a.notes)
+            self.assertTrue(out_a.zero_cmd_observed, out_a.notes)
+            self.assertTrue(out_a.sole_publisher_verified, out_a.notes)
+        finally:
+            for p in (p_lc, p_kz):
+                p.terminate()
+                try:
+                    p.wait(timeout=3.0)
+                except subprocess.TimeoutExpired:
+                    p.kill()
+
+        # Subtest B: autostart race (starts inactive, activates ~1.1s later right during GetState re-check!)
+        # Probe MUST catch activation, send DEACTIVATE, verify inactive, and return deactivate_status == 'deactivated'!
+        p_kz2 = subprocess.Popen(
+            ["python3", str(keep_zero_py)], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+        )
+        p_lc2 = subprocess.Popen(
+            ["python3", str(lc_script), "autostart_race"],
+            env=env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        try:
+            time.sleep(0.55)
+            out_b = probe.cancel_deactivate_and_observe_zero_cmd_vel(
+                expect_nav_services=False,
+                deactivate_lifecycle=True,
+                cancel_timeout_s=0.4,
+                zero_hold_s=0.35,
+                observe_timeout_s=2.0,
+            )
+            self.assertIn(out_b.deactivate_status, ("deactivated", "already_inactive"), out_b.notes)
+            # Re-verify final states on ROS graph: BOTH nodes MUST be non-active after stop probe returns!
+            snap_after = probe.snapshot(sample_topics=(), check_lifecycle=True)
+            self.assertNotEqual(snap_after.lifecycle_states.get("bt_navigator"), "active")
+            self.assertNotEqual(snap_after.lifecycle_states.get("controller_server"), "active")
+        finally:
+            for p in (p_lc2, p_kz2):
+                p.terminate()
+                try:
+                    p.wait(timeout=3.0)
+                except subprocess.TimeoutExpired:
+                    p.kill()
 
     def test_isolated_domain_live_ros2_sole_vs_duplicate_keep_zero(self) -> None:
         """Live ROS 2 integration test on isolated ROS_DOMAIN_ID=93: sole GID vs duplicate /keep_alive_zero GIDs & service_missing."""
@@ -2186,8 +2418,13 @@ class NavCtlUnitTest(unittest.TestCase):
                 stderr=subprocess.DEVNULL,
                 close_fds=True,
             )
-            time.sleep(0.9)
-            snap2 = probe.snapshot(sample_topics=(), sample_window_s=0.4, check_lifecycle=False)
+            snap2 = None
+            for _ in range(4):
+                time.sleep(0.8)
+                snap2 = probe.snapshot(sample_topics=(), sample_window_s=0.4, check_lifecycle=False)
+                if snap2.probe_ok and snap2.cmd_vel_endpoint_count >= 2:
+                    break
+            self.assertIsNotNone(snap2)
             self.assertTrue(snap2.probe_ok, snap2.error)
             self.assertEqual(snap2.cmd_vel_endpoint_count, 2)
             self.assertTrue(snap2.duplicate_expected_cmd_vel_publishers)

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 安装或卸载 Jetson 桌面 6 个导航与录包快捷方式（2D 待全栈冷启动验收后再开放）。
+# 安装或卸载 Jetson 桌面「MPPI 导航控制面板」单图标（自动清理旧版 6 个分散快捷方式）。
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -66,14 +66,11 @@ resolve_desktop_dir() {
 
 TARGET_DESKTOP="$(resolve_desktop_dir)"
 mkdir -p "${TARGET_DESKTOP}"
-WRAPPER="${PROJECT_ROOT}/scripts/lib/desktop_terminal_wrapper.sh"
 
-if [[ ! -x "${WRAPPER}" ]]; then
-    echo "找不到可执行包装脚本: ${WRAPPER}" >&2
-    exit 1
-fi
+PANEL_LAUNCHER="${PROJECT_ROOT}/scripts/nav_panel.sh"
+PANEL_DESKTOP_FILE="MPPI-Navigation-Control-Panel.desktop"
 
-SHORTCUT_FILES=(
+LEGACY_SHORTCUTS=(
     "00-nav-status.desktop"
     "01-start-25d-height-obstacle.desktop"
     "02-start-25d-height-jump.desktop"
@@ -82,104 +79,48 @@ SHORTCUT_FILES=(
     "05-record-bag-stop-verify.desktop"
 )
 
+# 无论安装还是卸载，先清理旧版 6 个分散图标避免桌面冗余
+for fname in "${LEGACY_SHORTCUTS[@]}"; do
+    rm -f "${TARGET_DESKTOP}/${fname}"
+done
+
 if "${UNINSTALL}"; then
-    for fname in "${SHORTCUT_FILES[@]}"; do
-        rm -f "${TARGET_DESKTOP}/${fname}"
-    done
-    echo "已从 ${TARGET_DESKTOP} 移除 6 个导航与录包快捷方式。"
+    rm -f "${TARGET_DESKTOP}/${PANEL_DESKTOP_FILE}"
+    echo "已从 ${TARGET_DESKTOP} 移除 MPPI 导航控制面板图标及旧版快捷方式。"
     exit 0
 fi
 
-write_shortcut() {
-    local filename="$1"
-    local display_name="$2"
-    local comment="$3"
-    local icon="$4"
-    local tag="$5"
-    shift 5
-    local args_str=""
-    local arg
-    for arg in "$@"; do
-        printf -v args_str '%s %q' "${args_str}" "${arg}"
-    done
+if [[ ! -x "${PANEL_LAUNCHER}" ]]; then
+    echo "找不到可执行面板启动脚本: ${PANEL_LAUNCHER}" >&2
+    exit 1
+fi
 
-    local path="${TARGET_DESKTOP}/${filename}"
-    cat > "${path}" <<EOF
+PANEL_PATH="${TARGET_DESKTOP}/${PANEL_DESKTOP_FILE}"
+cat > "${PANEL_PATH}" <<EOF
 [Desktop Entry]
 Version=1.0
 Type=Application
 Terminal=false
-Name=${display_name}
-Name[zh_CN]=${display_name}
-Comment=${comment}
-Icon=${icon}
-Exec=gnome-terminal --window --title="${display_name}" -- ${WRAPPER} ${tag}${args_str}
+Name=MPPI 导航控制面板
+Name[zh_CN]=MPPI 导航控制面板
+Comment=单窗口集中操作 2.5D 导航启停、一键全停、托管录包与三栏自动验包（无冗余包装终端）
+Icon=applications-system
+Exec=${PANEL_LAUNCHER}
 Categories=Utility;Robotics;
 EOF
-    chmod 0755 "${path}"
-}
-
-write_shortcut \
-    "00-nav-status.desktop" \
-    "00 查看导航与录包状态" \
-    "查看当前导航模式、生命周期节点、/cmd_vel 发布者、录包与磁盘余量" \
-    "utilities-system-monitor" \
-    "status" \
-    status
-
-write_shortcut \
-    "01-start-25d-height-obstacle.desktop" \
-    "01 启动2.5D导航 (HeightObstacle)" \
-    "互斥检查后启动 LIVO + 高程图 + HeightObstacle 导航栈并校验就绪" \
-    "media-playback-start" \
-    "start_height_obstacle" \
-    start height_obstacle
-
-write_shortcut \
-    "02-start-25d-height-jump.desktop" \
-    "02 启动2.5D导航 (HeightJump)" \
-    "互斥检查后启动 LIVO + 高程图 + HeightJump 导航栈并校验就绪" \
-    "media-seek-forward" \
-    "start_height_jump" \
-    start height_jump
-
-write_shortcut \
-    "03-stop-all-navigation.desktop" \
-    "03 一键停止全部导航栈" \
-    "最高优先级：无确认直接安全取消目标、确认零速、独立收尾录包并关闭全栈" \
-    "process-stop" \
-    "stop_all" \
-    stop
-
-write_shortcut \
-    "04-record-bag-start.desktop" \
-    "04 开始录包" \
-    "自动绑定当前激活模式话题集、预检数据流并开始受管 rosbag 录制" \
-    "media-record" \
-    "record_start" \
-    record start
-
-write_shortcut \
-    "05-record-bag-stop-verify.desktop" \
-    "05 停止录包并自动验包" \
-    "SIGINT 优雅停录并自动输出文件完整性、数据可分析性、异常快检三栏报告" \
-    "document-properties" \
-    "record_stop" \
-    record stop
+chmod 0755 "${PANEL_PATH}"
 
 GIO_WARN=0
 if command -v gio >/dev/null 2>&1; then
-    for fname in "${SHORTCUT_FILES[@]}"; do
-        if ! gio set "${TARGET_DESKTOP}/${fname}" metadata::trusted true >/dev/null 2>&1; then
-            GIO_WARN=1
-        fi
-    done
+    if ! gio set "${PANEL_PATH}" metadata::trusted true >/dev/null 2>&1; then
+        GIO_WARN=1
+    fi
 else
     GIO_WARN=1
 fi
 
-echo "已安装 6 个桌面快捷方式到: ${TARGET_DESKTOP}"
-echo "（注：2D 模式尚未完成冷启动全栈验收，按安全规范暂不安装 2D 启动图标。）"
+echo "已安装单窗口控制面板图标到: ${PANEL_PATH}"
+echo "（已同步清理旧版 6 个分散桌面图标；2D 启动按钮在冷启动验收前保持面板内灰显禁用。）"
 if (( GIO_WARN )); then
     echo "提示：当前会话无桌面 DBus/GVFS 上下文，gio metadata::trusted 未能自动写入。" >&2
     echo "      首次在 Jetson 桌面双击图标时，请右键图标选择「允许启动 (Allow Launching)」，或在桌面终端重跑本脚本。" >&2

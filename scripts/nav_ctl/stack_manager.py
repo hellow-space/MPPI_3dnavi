@@ -114,6 +114,7 @@ class StackManager:
         in_flight_join_timeout_s: float = 6.0,
         nav_stop_grace_s: float = 2.0,
         livo_stop_grace_s: float = 3.0,
+        livo_pane_stagger_s: float = 2.0,
     ) -> None:
         self.project_root = project_root.resolve()
         self.store = store
@@ -139,6 +140,7 @@ class StackManager:
         self.in_flight_join_timeout_s = in_flight_join_timeout_s
         self.nav_stop_grace_s = nav_stop_grace_s
         self.livo_stop_grace_s = livo_stop_grace_s
+        self.livo_pane_stagger_s = livo_pane_stagger_s
 
     # ------------------------------------------------------------------
     # START
@@ -153,8 +155,15 @@ class StackManager:
         clear_fault: bool = False,
         livo_wait_s: float = 5.0,
         elevation_wait_s: float = 5.0,
-        readiness_timeout_s: float = 25.0,
+        readiness_timeout_s: float = 60.0,
+        progress_cb: Optional[Callable[[str], None]] = None,
     ) -> StackActionResult:
+        def _emit(msg: str) -> None:
+            if progress_cb is not None:
+                try:
+                    progress_cb(msg)
+                except Exception:
+                    pass
         if profile_name not in PROFILES:
             return StackActionResult(
                 False,
@@ -325,12 +334,15 @@ class StackManager:
                     f"timing 全栈启动脚本失败({res.returncode}): {(res.stderr or res.stdout).strip()}",
                 )
         else:
-            # Stage 1: Standard LIVO (atomic session creation with immutable token — NEVER runs kill-by-name start_livo.sh!)
+            # Stage 1: Standard LIVO (atomic session creation + 2s+2s interruptible pane stagger)
+            _emit("[阶段 1/4] 正在启动雷达与定位会话 livo_system（Livox → 2s → FAST-LIVO2 → 2s → PCL）...")
             if not self._begin_stage(my_run_id, stage="livo", livo_tmux_session="livo_system"):
                 return self._abort_interrupted_start("认领 LIVO 前已被停止打断", my_run_id)
 
             try:
-                livo_ok, livo_tok, livo_err = self._start_managed_livo_session(my_run_id)
+                livo_ok, livo_tok, livo_err = self._start_managed_livo_session(
+                    my_run_id, should_abort=should_abort, progress_cb=_emit
+                )
                 still_mine, handed_off, can_self_clean = self._finish_stage(
                     my_run_id,
                     livo_session_token=livo_tok,
@@ -350,11 +362,13 @@ class StackManager:
                     my_run_id,
                     f"LIVO 原子启动失败（不会替换或回滚外部同名会话）：{livo_err}",
                 )
+            _emit(f"[阶段 1/4] 定位会话已启动，等待 {livo_wait_s:.0f}s 稳定...")
             if not interruptible_sleep(livo_wait_s, should_abort):
                 return self._abort_interrupted_start("LIVO 等待期间收到停止请求", my_run_id)
 
             # Stage 2: Elevation container (atomic Docker Engine API 204-vs-304 exclusive start!)
             if spec.requires_elevation_container:
+                _emit(f"[阶段 2/4] 正在独占启动高程图容器 {ELEVATION_CONTAINER_NAME} 并打开高程图窗口...")
                 if not self._begin_stage(
                     my_run_id, stage="elevation", started_elevation_container=True
                 ):
@@ -417,11 +431,13 @@ class StackManager:
                             my_run_id,
                             f"拉起高程图终端失败({g_res.returncode}): {(g_res.stderr or g_res.stdout).strip()}",
                         )
+                _emit(f"[阶段 2/4] 高程图窗口已拉起，等待 {elevation_wait_s:.0f}s 初始化...")
                 if not interruptible_sleep(elevation_wait_s, should_abort):
                     return self._abort_interrupted_start("高程图等待期间收到停止请求", my_run_id)
 
             # Stage 3: Navigation tmux session (no-replace atomic creation emitting MPPI_CREATED_SESSION_TOKEN!)
             nav_session = f"mppi_nav_{spec.nav_session_profile}"
+            _emit(f"[阶段 3/4] 正在启动导航窗口 {nav_session} ({spec.params_file})...")
             if not self._begin_stage(my_run_id, stage="nav", nav_tmux_session=nav_session):
                 return self._abort_interrupted_start("认领 Nav2 会话前已被停止打断", my_run_id)
 
@@ -464,7 +480,8 @@ class StackManager:
                     f"Nav2 会话原子启动失败({n_res.returncode}): {(n_res.stderr or n_res.stdout).strip()}",
                 )
 
-        # Stage 4: Readiness gate
+        # Stage 4: Readiness gate (timed from Nav2 launch, streaming live missing items)
+        _emit(f"[阶段 4/4] 开始就绪门禁校验（上限 {readiness_timeout_s:.0f}s，检查 5 个生命周期节点 + 传感器话题 + 唯一 /cmd_vel）...")
         nav_sess_for_pid = f"mppi_nav_{spec.nav_session_profile}"
         ready_ok, ready_details, _ = self._wait_for_readiness(
             spec,
@@ -472,6 +489,7 @@ class StackManager:
             nav_token=nav_tok_for_ready,
             timeout_s=readiness_timeout_s,
             should_abort=should_abort,
+            progress_cb=_emit,
         )
         if should_abort():
             return self._abort_interrupted_start("就绪检查期间收到停止请求", my_run_id)
@@ -516,6 +534,7 @@ class StackManager:
         dry_run: bool = False,
         adopt_legacy: bool = False,
         clear_fault_on_clean: bool = True,
+        progress_cb: Optional[Callable[[str], None]] = None,
     ) -> StackActionResult:
         if dry_run:
             return StackActionResult(
@@ -532,6 +551,7 @@ class StackManager:
                 return self._execute_serialized_stop(
                     adopt_legacy=adopt_legacy,
                     clear_fault_on_clean=clear_fault_on_clean,
+                    progress_cb=progress_cb,
                 )
         except OSError as exc:
             # Even if teardown_lock file cannot be opened/locked (e.g. ENOSPC), NEVER abort stop!
@@ -540,6 +560,7 @@ class StackManager:
                 adopt_legacy=adopt_legacy,
                 clear_fault_on_clean=clear_fault_on_clean,
                 pre_fault=f"获取停栈锁失败（可能状态盘异常，仍继续执行有界停控拆栈）：{exc}",
+                progress_cb=progress_cb,
             )
 
     def _execute_serialized_stop(
@@ -548,8 +569,19 @@ class StackManager:
         adopt_legacy: bool,
         clear_fault_on_clean: bool,
         pre_fault: Optional[str] = None,
+        progress_cb: Optional[Callable[[str], None]] = None,
     ) -> StackActionResult:
+        def _emit(msg: str) -> None:
+            if progress_cb is not None:
+                try:
+                    progress_cb(msg)
+                except Exception:
+                    pass
+
+        t_stop_total_0 = time.monotonic()
+        step_timings: List[str] = []
         self.store.request_stop("user_stop")
+        _emit("[停机 1/5] 进入 STOPPING 并收敛在途启动阶段...")
         details: List[str] = []
         fault_reasons: List[str] = []
         if pre_fault:
@@ -675,11 +707,14 @@ class StackManager:
                     nav_identity_verified = True
 
         stop_safety: Optional[StopSafetyOutcome] = None
+        t_safety_0 = time.monotonic()
         if owned.nav_tmux_session and nav_identity_verified:
+            _emit("[停机 2/5] 正在取消目标、核验并停用生命周期入口、确认 /cmd_vel 唯一连续零速...")
             stop_safety = self.ros_probe.cancel_deactivate_and_observe_zero_cmd_vel(
                 expect_nav_services=True,
                 deactivate_lifecycle=True,
             )
+            step_timings.append(f"安全停控={time.monotonic() - t_safety_0:.2f}s")
             details.append(
                 f"[停控 1/4] 生命周期入口封口：{stop_safety.deactivate_status}"
             )
@@ -693,9 +728,16 @@ class StackManager:
                 "[停控 4/4] 底盘物理停稳：未确认（无独立轮速反馈，请现场目视确认；软件停机不替代硬件急停！）"
             )
             details.extend(stop_safety.notes)
+            deact_ok = stop_safety.deactivate_status in ("deactivated", "already_inactive")
+            # If both lifecycle nodes are verified stably non-active (e.g. unconfigured during mid-start interrupt),
+            # action cancel services may not yet exist; any other cancel failure still faults.
+            cancel_bad = stop_safety.cancel_status in ("timeout", "error", "rejected") or (
+                stop_safety.cancel_status == "service_missing"
+                and stop_safety.deactivate_status != "already_inactive"
+            )
             if (
-                stop_safety.deactivate_status != "deactivated"
-                or stop_safety.cancel_status in ("timeout", "error", "rejected", "service_missing")
+                not deact_ok
+                or cancel_bad
                 or not stop_safety.zero_cmd_observed
                 or not stop_safety.sole_publisher_verified
             ):
@@ -705,6 +747,7 @@ class StackManager:
                     f"zero={stop_safety.zero_cmd_observed}, sole_pub={stop_safety.sole_publisher_verified})"
                 )
         else:
+            step_timings.append(f"安全停控(跳过)={time.monotonic() - t_safety_0:.2f}s")
             stop_safety = StopSafetyOutcome(
                 deactivate_status="skipped",
                 cancel_status="skipped",
@@ -719,34 +762,44 @@ class StackManager:
         remaining_owned = OwnedResources()
 
         if owned.nav_tmux_session:
+            _emit(f"[停机 3/5] 正在关闭导航会话 {owned.nav_tmux_session}...")
+            t_nav_0 = time.monotonic()
             ok_nav, msg_nav = self.tmux.stop_session(
                 owned.nav_tmux_session,
                 expected_token=owned.nav_session_token,
                 require_token=True,
                 grace_seconds=self.nav_stop_grace_s,
             )
+            dt_nav = time.monotonic() - t_nav_0
+            step_timings.append(f"拆Nav2={dt_nav:.2f}s")
             if ok_nav:
-                details.append(f"已关闭导航会话：{owned.nav_tmux_session} ({msg_nav})")
+                details.append(f"已关闭导航会话：{owned.nav_tmux_session} ({msg_nav}, {dt_nav:.2f}s)")
             else:
                 fault_reasons.append(f"关闭导航会话失败 ({owned.nav_tmux_session})：{msg_nav}")
                 remaining_owned.nav_tmux_session = owned.nav_tmux_session
                 remaining_owned.nav_session_token = owned.nav_session_token
 
         if owned.started_elevation_container:
+            _emit(f"[停机 3/5] 正在按 ID 关闭高程图容器 {ELEVATION_CONTAINER_NAME}...")
+            t_doc_0 = time.monotonic()
             ok_doc, msg_doc = self.docker.stop_container(
                 ELEVATION_CONTAINER_NAME,
                 expected_token=owned.elevation_container_token,
                 require_token=True,
                 timeout_s=10,
             )
+            dt_doc = time.monotonic() - t_doc_0
+            step_timings.append(f"拆容器={dt_doc:.2f}s")
             if ok_doc:
-                details.append(f"已关闭高程图容器：{ELEVATION_CONTAINER_NAME} ({msg_doc})")
+                details.append(f"已关闭高程图容器：{ELEVATION_CONTAINER_NAME} ({msg_doc}, {dt_doc:.2f}s)")
             else:
                 fault_reasons.append(f"关闭高程图容器失败 ({ELEVATION_CONTAINER_NAME})：{msg_doc}")
                 remaining_owned.started_elevation_container = True
                 remaining_owned.elevation_container_token = owned.elevation_container_token
 
         if owned.livo_tmux_session:
+            _emit(f"[停机 3/5] 正在关闭定位会话 {owned.livo_tmux_session}...")
+            t_livo_0 = time.monotonic()
             # Target immutable tmux session_id directly (NEVER call external stop_livo.sh which kills by name!)
             is_timing_livo = owned.livo_tmux_session == "livo_system_timing"
             timing_grace = float(os.environ.get("TIMING_STOP_TIMEOUT_SECONDS", "15"))
@@ -758,15 +811,20 @@ class StackManager:
                 wait_panes_dead=is_timing_livo,
                 preserve_on_timeout=is_timing_livo,
             )
+            dt_livo = time.monotonic() - t_livo_0
+            step_timings.append(f"拆LIVO={dt_livo:.2f}s")
             if ok_livo:
-                details.append(f"已关闭定位会话：{owned.livo_tmux_session} ({msg_livo})")
+                details.append(f"已关闭定位会话：{owned.livo_tmux_session} ({msg_livo}, {dt_livo:.2f}s)")
             else:
                 fault_reasons.append(f"关闭定位会话失败 ({owned.livo_tmux_session})：{msg_livo}")
                 remaining_owned.livo_tmux_session = owned.livo_tmux_session
                 remaining_owned.livo_session_token = owned.livo_session_token
 
         # Step 3: Tri-state post-stop verification (probe failure is NEVER treated as clean!)
+        _emit("[停机 4/5] 正在做停机后 ROS 图退出核验（确认 /cmd_vel 无残留发布者）...")
+        t_post_0 = time.monotonic()
         snap = self.ros_probe.snapshot(sample_topics=(), check_lifecycle=False)
+        step_timings.append(f"退出核验={time.monotonic() - t_post_0:.2f}s")
         if not snap.probe_ok:
             fault_reasons.append(f"停机后 ROS 图核验失败（无法确认 /cmd_vel 已清空）：{snap.error}")
         elif snap.cmd_vel_publishers:
@@ -775,6 +833,11 @@ class StackManager:
                 for p in snap.cmd_vel_publishers
             )
             fault_reasons.append(f"停机后仍检测到 /cmd_vel 发布端点：{pub_desc}（未自动强杀未知进程）")
+
+        total_stop_s = time.monotonic() - t_stop_total_0
+        timeline_line = f"[停机分段耗时] {' | '.join(step_timings)} | 总计={total_stop_s:.2f}s"
+        details.append(timeline_line)
+        _emit(f"[停机 5/5] {timeline_line}")
 
         if unclaimed:
             details.append(
@@ -1260,8 +1323,14 @@ class StackManager:
             unclaimed.append(f"tmux:{RECORDER_TMUX_SESSION}")
         return unclaimed
 
-    def _start_managed_livo_session(self, run_id: str) -> tuple[bool, Optional[str], str]:
-        """Atomically create `livo_system` without replacing external sessions, then populate 3 LIVO panes by immutable ID."""
+    def _start_managed_livo_session(
+        self,
+        run_id: str,
+        *,
+        should_abort: Optional[Callable[[], bool]] = None,
+        progress_cb: Optional[Callable[[str], None]] = None,
+    ) -> tuple[bool, Optional[str], str]:
+        """Atomically create `livo_system` without replacing external sessions, then populate 3 panes with 2s+2s interruptible stagger."""
         ok, token, err = self.tmux.create_session_atomic(
             "livo_system", window_name="main", run_id=run_id, timeout=5.0
         )
@@ -1269,6 +1338,7 @@ class StackManager:
             return False, None, err or "原子创建 livo_system 失败"
 
         sid = token.split(":", 1)[0]
+        abort_fn = should_abort or (lambda: False)
         if os.environ.get("MPPI_NAV_CTL_LIVO_MOCK_PANES") != "1":
             self.runner.run(["tmux", "set-option", "-t", sid, "mouse", "on"], timeout=3.0)
             self.runner.run(
@@ -1301,6 +1371,8 @@ class StackManager:
                 ],
                 timeout=3.0,
             )
+            if not interruptible_sleep(self.livo_pane_stagger_s, abort_fn):
+                return False, token, "LIVO 错峰等待期间收到停止请求 (Livox -> FAST-LIVO2)"
             self.runner.run(["tmux", "split-window", "-h", "-t", f"{sid}:0.0"], timeout=3.0)
             self.runner.run(
                 ["tmux", "select-pane", "-t", f"{sid}:0.1", "-T", "FAST-LIVO2"], timeout=3.0
@@ -1318,6 +1390,8 @@ class StackManager:
                 ],
                 timeout=3.0,
             )
+            if not interruptible_sleep(self.livo_pane_stagger_s, abort_fn):
+                return False, token, "LIVO 错峰等待期间收到停止请求 (FAST-LIVO2 -> PCL)"
             self.runner.run(["tmux", "split-window", "-v", "-t", f"{sid}:0.1"], timeout=3.0)
             self.runner.run(["tmux", "select-pane", "-t", f"{sid}:0.2", "-T", "PCL"], timeout=3.0)
             self.runner.run(
@@ -1623,16 +1697,21 @@ class StackManager:
         nav_token: Optional[str] = None,
         timeout_s: float,
         should_abort: Callable[[], bool],
+        progress_cb: Optional[Callable[[str], None]] = None,
     ) -> tuple[bool, List[str], Optional[RosGraphSnapshot]]:
-        deadline = time.monotonic() + max(3.0, timeout_s)
+        t0 = time.monotonic()
+        effective_timeout = max(3.0, timeout_s)
+        deadline = t0 + effective_timeout
         last_snap: Optional[RosGraphSnapshot] = None
         last_issues: List[str] = []
         age_limits = dict(spec.required_live_topic_limits)
+        poll_idx = 0
 
         while time.monotonic() < deadline:
             if should_abort():
                 return False, ["收到停止请求"], last_snap
 
+            poll_idx += 1
             snap = self.ros_probe.snapshot(
                 sample_topics=spec.required_live_topics,
                 topic_age_limits=age_limits,
@@ -1726,10 +1805,42 @@ class StackManager:
                         )
 
                 if not issues:
+                    elapsed_ok = time.monotonic() - t0
+                    if progress_cb is not None:
+                        try:
+                            progress_cb(f"[就绪检查 {elapsed_ok:.1f}s/{effective_timeout:.0f}s] 全部门禁通过！")
+                        except Exception:
+                            pass
                     return True, notes, snap
 
             last_issues = issues
+            elapsed_now = time.monotonic() - t0
+            if progress_cb is not None:
+                try:
+                    progress_cb(
+                        f"[就绪检查 {elapsed_now:.1f}s/{effective_timeout:.0f}s | 第 {poll_idx} 轮] "
+                        + "；".join(issues)
+                    )
+                except Exception:
+                    pass
             if not interruptible_sleep(1.0, should_abort):
                 return False, ["收到停止请求"], last_snap
 
-        return False, last_issues, last_snap
+        # Preserve full last-probe diagnostics so operator can inspect root cause after rollback!
+        elapsed_final = time.monotonic() - t0
+        timeout_diagnostics = [
+            f"就绪等待超时（已等待 {elapsed_final:.1f}s / 上限 {effective_timeout:.0f}s，共探针 {poll_idx} 轮）"
+        ]
+        timeout_diagnostics.extend(last_issues)
+        if last_snap is not None and last_snap.probe_ok:
+            lc_dump = ", ".join(
+                f"{n}={last_snap.lifecycle_states.get(n, 'missing')}" for n in CORE_LIFECYCLE_NODES
+            )
+            timeout_diagnostics.append(f"末轮生命周期快照：{lc_dump}")
+            for topic, _ in spec.required_live_topic_limits:
+                tf = last_snap.topic_freshness.get(topic)
+                if tf is not None:
+                    timeout_diagnostics.append(
+                        f"末轮话题快照 {topic}: discovered={tf.discovered}, frames={tf.messages_observed}, age={tf.latest_age_s}s, basis={tf.freshness_basis}"
+                    )
+        return False, timeout_diagnostics, last_snap

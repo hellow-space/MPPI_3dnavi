@@ -111,7 +111,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_start.add_argument("--clear-fault", action="store_true")
     p_start.add_argument("--livo-wait", type=float, default=5.0)
     p_start.add_argument("--elevation-wait", type=float, default=5.0)
-    p_start.add_argument("--readiness-timeout", type=float, default=25.0)
+    p_start.add_argument("--readiness-timeout", type=float, default=60.0)
 
     p_stop = sub.add_parser("stop", help="一键安全停止全部受管导航栈（最高优先级，可重入）")
     p_stop.add_argument("--dry-run", action="store_true")
@@ -182,6 +182,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     try:
         if args.cmd == "start":
             mgr = StackManager(project_root, store)
+            live_cb = (lambda m: print(m, flush=True)) if not args.json else None
             res = mgr.start(
                 args.profile,
                 livo_mode=args.livo,
@@ -191,6 +192,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 livo_wait_s=args.livo_wait,
                 elevation_wait_s=args.elevation_wait,
                 readiness_timeout_s=args.readiness_timeout,
+                progress_cb=live_cb,
             )
             if args.json:
                 print(
@@ -207,7 +209,12 @@ def main(argv: Optional[List[str]] = None) -> int:
 
         if args.cmd == "stop":
             mgr = StackManager(project_root, store)
-            res = mgr.stop(dry_run=args.dry_run, adopt_legacy=args.adopt_legacy)
+            live_cb = (lambda m: print(m, flush=True)) if not args.json else None
+            res = mgr.stop(
+                dry_run=args.dry_run,
+                adopt_legacy=args.adopt_legacy,
+                progress_cb=live_cb,
+            )
             if args.json:
                 print(
                     json.dumps(

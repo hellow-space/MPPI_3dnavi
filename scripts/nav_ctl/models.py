@@ -180,7 +180,7 @@ class RecorderLease:
 
 @dataclass
 class StopSafetyOutcome:
-    deactivate_status: str  # "deactivated" | "partial" | "skipped" | "error"
+    deactivate_status: str  # "deactivated" | "already_inactive" | "partial" | "skipped" | "error"
     cancel_status: str  # "accepted" | "no_active_goal" | "rejected" | "service_missing" | "timeout" | "skipped" | "error"
     zero_cmd_observed: bool
     zero_cmd_duration_s: float
