@@ -525,7 +525,7 @@ def _worker_cancel_and_observe_zero(
     ]
     clients = [node.create_client(CancelGoal, srv) for srv in cancel_services]
     # Bounded discovery settle so Fast DDS / CycloneDDS finishes resolving action services AND /cmd_vel endpoint names
-    ready_end = time.monotonic() + (1.2 if expect_nav_services else 0.7)
+    ready_end = time.monotonic() + (1.8 if expect_nav_services else 0.7)
     while time.monotonic() < ready_end:
         rclpy.spin_once(node, timeout_sec=0.05)
         svcs_ok = (not expect_nav_services) or all(c.service_is_ready() for c in clients)

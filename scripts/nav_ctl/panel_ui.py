@@ -53,7 +53,7 @@ class PanelController:
 
         self._lock = threading.Lock()
         self._start_busy = False
-        self._stop_busy = False
+        self._stop_active_count = 0
         self._rec_busy = False
         self._status_busy = False
 
@@ -76,15 +76,21 @@ class PanelController:
         with self._lock:
             snap = {
                 "start_busy": self._start_busy,
-                "stop_busy": self._stop_busy,
+                "stop_busy": self._stop_active_count > 0,
                 "rec_busy": self._rec_busy,
                 "status_busy": self._status_busy,
             }
         self.events.put(("busy", snap))
 
-    def trigger_status_refresh(self) -> bool:
+    def is_transition_busy(self) -> bool:
+        with self._lock:
+            return self._start_busy or self._stop_active_count > 0
+
+    def trigger_status_refresh(self, *, skip_if_transitioning: bool = False) -> bool:
         with self._lock:
             if self._status_busy:
+                return False
+            if skip_if_transitioning and (self._start_busy or self._stop_active_count > 0):
                 return False
             self._status_busy = True
         self._emit_busy()
@@ -152,13 +158,14 @@ class PanelController:
                 self._emit_busy()
                 self.trigger_status_refresh()
 
-        threading.Thread(target=_worker, name="panel-start", daemon=True).start()
+        # Non-daemon so closing the GUI window never aborts an active start/rollback mid-flight
+        threading.Thread(target=_worker, name="panel-start", daemon=False).start()
         return True
 
     def trigger_stop(self, *, adopt_legacy: bool = False) -> bool:
         """Highest-priority independent stop thread: NEVER queued behind start, status, or bag verify!"""
         with self._lock:
-            self._stop_busy = True
+            self._stop_active_count += 1
         self._emit_busy()
 
         def _worker() -> None:
@@ -190,11 +197,12 @@ class PanelController:
                 self.events.put(("action_done", {"action": "stop", "ok": False, "code": "EXCEPTION"}))
             finally:
                 with self._lock:
-                    self._stop_busy = False
+                    self._stop_active_count = max(0, self._stop_active_count - 1)
                 self._emit_busy()
                 self.trigger_status_refresh()
 
-        threading.Thread(target=_worker, name="panel-stop-priority", daemon=True).start()
+        # Non-daemon so closing the GUI window mid-stop still completes full safe teardown!
+        threading.Thread(target=_worker, name="panel-stop-priority", daemon=False).start()
         return True
 
     def trigger_record_start(self, *, tag: Optional[str] = None) -> bool:
@@ -231,7 +239,7 @@ class PanelController:
                 self._emit_busy()
                 self.trigger_status_refresh()
 
-        threading.Thread(target=_worker, name="panel-rec-start", daemon=True).start()
+        threading.Thread(target=_worker, name="panel-rec-start", daemon=False).start()
         return True
 
     def trigger_record_stop(self, *, adopt_legacy: bool = False) -> bool:
@@ -272,7 +280,7 @@ class PanelController:
                 self._emit_busy()
                 self.trigger_status_refresh()
 
-        threading.Thread(target=_worker, name="panel-rec-stop", daemon=True).start()
+        threading.Thread(target=_worker, name="panel-rec-stop", daemon=False).start()
         return True
 
 
@@ -317,9 +325,13 @@ class NavControlPanelApp:
         self.tag_var = tk.StringVar(value="")
 
         self._build_ui(scrolledtext)
+        self._closing = False
+        self._poll_job: Optional[str] = None
+        self._status_job: Optional[str] = None
+        self.root.protocol("WM_DELETE_WINDOW", self._on_close)
         self._schedule_queue_poll()
-        self._schedule_periodic_status()
         self.controller.trigger_status_refresh()
+        self._status_job = self.root.after(5000, self._schedule_periodic_status)
 
     def _build_ui(self, scrolledtext: Any) -> None:
         tk = self.tk
@@ -687,7 +699,19 @@ class NavControlPanelApp:
         # Priority STOP button is NEVER disabled!
         self.btn_stop_all.configure(state=tk.NORMAL)
 
+    def _on_close(self) -> None:
+        self._closing = True
+        for job in (self._poll_job, self._status_job):
+            if job is not None:
+                try:
+                    self.root.after_cancel(job)
+                except Exception:
+                    pass
+        self.root.destroy()
+
     def _schedule_queue_poll(self) -> None:
+        if self._closing:
+            return
         try:
             while True:
                 kind, payload = self.controller.events.get_nowait()
@@ -701,11 +725,15 @@ class NavControlPanelApp:
                     self._apply_busy(payload)
         except queue.Empty:
             pass
-        self.root.after(100, self._schedule_queue_poll)
+        if not self._closing:
+            self._poll_job = self.root.after(100, self._schedule_queue_poll)
 
     def _schedule_periodic_status(self) -> None:
-        self.controller.trigger_status_refresh()
-        self.root.after(5000, self._schedule_periodic_status)
+        if self._closing:
+            return
+        self.controller.trigger_status_refresh(skip_if_transitioning=True)
+        if not self._closing:
+            self._status_job = self.root.after(5000, self._schedule_periodic_status)
 
     def run(self) -> int:
         self._append_log("控制面板已就绪。点启动仅打开原有功能窗口；随时可点红色按钮一键安全全停。")

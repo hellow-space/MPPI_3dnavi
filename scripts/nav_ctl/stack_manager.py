@@ -1638,7 +1638,7 @@ class StackManager:
                 owned.nav_tmux_session,
                 expected_token=owned.nav_session_token,
                 require_token=True,
-                grace_seconds=2.0,
+                grace_seconds=self.nav_stop_grace_s,
             )
             if ok:
                 rollback_notes.append(f"已回滚导航会话：{owned.nav_tmux_session}")
@@ -1666,7 +1666,7 @@ class StackManager:
                 owned.livo_tmux_session,
                 expected_token=owned.livo_session_token,
                 require_token=True,
-                grace_seconds=2.5,
+                grace_seconds=self.livo_stop_grace_s,
             )
             if ok:
                 rollback_notes.append(f"已回滚定位会话：{owned.livo_tmux_session}")

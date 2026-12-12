@@ -2005,18 +2005,15 @@ class NavCtlUnitTest(unittest.TestCase):
             os.environ.pop("TMUX", None)
             os.environ["ROS_DOMAIN_ID"] = "94"
             os.environ["ROS_LOCALHOST_ONLY"] = "0"
-            os.environ["RMW_IMPLEMENTATION"] = "rmw_fastrtps_cpp"
+            os.environ["RMW_IMPLEMENTATION"] = "rmw_cyclonedds_cpp"
             os.environ["MPPI_NAV_CTL_HEADLESS"] = "1"
             os.environ["MPPI_NAV_CTL_LIVO_MOCK_PANES"] = "1"
-            if dds_xml.is_file():
-                os.environ["SKIP_DEFAULT_XML"] = "1"
-                os.environ["FASTRTPS_DEFAULT_PROFILES_FILE"] = str(dds_xml)
 
             runner = RealTmuxMockDockerRunner(
                 harness_py, PROJECT_ROOT / "src/fishbot_navigation2/nodes/keep_zero.py"
             )
             real_probe = RosProbe(
-                PROJECT_ROOT, ros_domain_id="94", rmw_implementation="rmw_fastrtps_cpp"
+                PROJECT_ROOT, ros_domain_id="94", rmw_implementation="rmw_cyclonedds_cpp"
             )
             rec_mgr = BagRecorderManager(
                 PROJECT_ROOT, self.store, runner=runner, ros_probe=real_probe, min_free_gb=0.1
