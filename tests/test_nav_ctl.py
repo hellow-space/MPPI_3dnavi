@@ -3082,5 +3082,243 @@ class NavCtlUnitTest(unittest.TestCase):
                         p.kill()
 
 
+    def test_recording_ready_gate_three_column_decoupled_rollback_and_partial_fault_recovery(self) -> None:
+        """End-to-end robustness regression covering Codex field-log acceptance set:
+        1. STARTING / zero-frame blocks standard recording (STACK_NOT_READY / PREFLIGHT_NO_MESSAGES), emits persistent banner & '未生成',
+           and readiness timeout rolls back with structured category `readiness_timeout`.
+        2. READY -> start_recording -> stop_recording populates 3-column report while navigation stack stays READY (0 stack teardown).
+        3. Recoverable crashed recorder (tmux absent, lease+bag present) is detected by status() and cleanly finalized.
+        4. Rollback hands off ONLY a recorder matching exact `stack_run_id` without waiting on verification.
+        5. Partial deactivate (controller_server timeout) retains FAULT with separated UI banner; 2nd stop clears latch & advances stop_epoch.
+        """
+        from nav_ctl.panel_ui import PanelController
+
+        runner = FakeSystemRunner()
+        probe = FakeRosProbe(runner)
+        rec_mgr = BagRecorderManager(
+            PROJECT_ROOT, self.store, runner=runner, ros_probe=probe, min_free_gb=0.1
+        )
+        rec_mgr.toolkit_root = self.tmp_path / "bags_toolkit_robust"
+        (rec_mgr.toolkit_root / "config").mkdir(parents=True, exist_ok=True)
+        (rec_mgr.toolkit_root / "config" / "elevation_recording_topics.sh").write_text(
+            (PROJECT_ROOT / "nav_experiment_toolkit/config/elevation_recording_topics.sh").read_text(
+                encoding="utf-8"
+            ),
+            encoding="utf-8",
+        )
+        mgr = StackManager(
+            PROJECT_ROOT,
+            self.store,
+            runner=runner,
+            ros_probe=probe,
+            recorder_mgr=rec_mgr,
+            livo_dir=self.livo_dir,
+            nav_stop_grace_s=0.15,
+            livo_stop_grace_s=0.15,
+            livo_pane_stagger_s=0.0,
+        )
+        ctrl = PanelController(
+            PROJECT_ROOT,
+            self.store,
+            stack_mgr=mgr,
+            recorder_mgr=rec_mgr,
+            livo_wait_s=0.0,
+            elevation_wait_s=0.0,
+            readiness_timeout_s=3.0,
+        )
+
+        # 1. Recording in IDLE is rejected with STACK_NOT_READY -> persistent rec_banner + bag_report_none("未生成")
+        self.assertTrue(ctrl.trigger_record_start(tag="idle_try"))
+        evs1 = []
+        dl1 = time.monotonic() + 3.0
+        done1 = None
+        while time.monotonic() < dl1 and done1 is None:
+            try:
+                k, p = ctrl.events.get(timeout=0.05)
+                evs1.append((k, p))
+                if k == "action_done" and p.get("action") == "record_start":
+                    done1 = p
+            except Exception:
+                pass
+        self.assertIsNotNone(done1)
+        self.assertFalse(done1["ok"])
+        self.assertEqual(done1["code"], "STACK_NOT_READY")
+        self.assertTrue(
+            any(k == "rec_banner" and "STACK_NOT_READY" in p["text"] for k, p in evs1), evs1
+        )
+        self.assertTrue(
+            any(k == "bag_report_none" and p["label"] == "未生成" for k, p in evs1), evs1
+        )
+
+        # Start with unready topic -> during STARTING, standard record_start is rejected (STACK_NOT_READY),
+        # and readiness timeout rolls back with structured category `readiness_timeout` + persistent nav_banner!
+        probe.future_stamp_topics = {"/elevation_mapping_node/elevation_map"}
+        self.assertTrue(ctrl.trigger_start("height_obstacle"))
+        # Wait briefly until phase == STARTING
+        dl_st = time.monotonic() + 2.0
+        while time.monotonic() < dl_st and self.store.load().phase != "STARTING":
+            time.sleep(0.05)
+        res_rec_starting = rec_mgr.start_recording(tag="mid_start_try", skip_live_preflight=True)
+        self.assertFalse(res_rec_starting.ok)
+        self.assertEqual(res_rec_starting.code, "STACK_NOT_READY")
+
+        evs_fail = []
+        done_start = None
+        dl2 = time.monotonic() + 6.0
+        while time.monotonic() < dl2 and done_start is None:
+            try:
+                k, p = ctrl.events.get(timeout=0.05)
+                evs_fail.append((k, p))
+                if k == "action_done" and p.get("action") == "start":
+                    done_start = p
+            except Exception:
+                pass
+        self.assertIsNotNone(done_start)
+        self.assertFalse(done_start["ok"])
+        self.assertEqual(done_start["code"], "START_FAILED")
+        self.assertTrue(
+            any(
+                k == "nav_banner"
+                and "就绪门禁超时" in p["text"]
+                and "已自动回撤" in p["text"]
+                for k, p in evs_fail
+            ),
+            evs_fail,
+        )
+        probe.future_stamp_topics.clear()
+        self.assertTrue(mgr.stop().ok)
+
+        # 2. READY -> start_recording -> stop_recording populates 3-column report AND leaves nav stack READY!
+        self.assertTrue(
+            mgr.start("height_obstacle", livo_wait_s=0.0, elevation_wait_s=0.0, readiness_timeout_s=3.0).ok
+        )
+        run_id_active = self.store.load().run_id
+        rec_ok = rec_mgr.start_recording(tag="ready_ok", skip_live_preflight=True)
+        self.assertTrue(rec_ok.ok, rec_ok.message)
+        lease_now = self.store.load_recorder()
+        self.assertEqual(lease_now.stack_run_id, run_id_active)
+        bag_dir = Path(rec_ok.bag_dir)
+        _create_synthetic_bag(bag_dir)
+
+        st_live = mgr.status()["live"]
+        self.assertTrue(st_live["recorder_instance_verified"])
+        self.assertFalse(st_live["recorder_recoverable"])
+
+        self.assertTrue(ctrl.trigger_record_stop())
+        evs_rec_stop = []
+        rec_stop_done = None
+        dl3 = time.monotonic() + 5.0
+        while time.monotonic() < dl3 and rec_stop_done is None:
+            try:
+                k, p = ctrl.events.get(timeout=0.05)
+                evs_rec_stop.append((k, p))
+                if k == "action_done" and p.get("action") == "record_stop":
+                    rec_stop_done = p
+            except Exception:
+                pass
+        self.assertIsNotNone(rec_stop_done)
+        self.assertTrue(rec_stop_done["ok"])
+        bag_reports = [p for k, p in evs_rec_stop if k == "bag_report"]
+        self.assertEqual(len(bag_reports), 1, "Expected 3-column bag_report event after stop_recording!")
+        self.assertEqual(bag_reports[0].file_integrity.verdict, "PASS")
+        self.assertEqual(bag_reports[0].anomaly_scan.verdict, "INDETERMINATE")
+        # Navigation stack MUST remain READY and completely untouched!
+        self.assertEqual(self.store.load().phase, "READY")
+        self.assertIn("mppi_nav_height_obstacle", runner.tmux_sessions)
+        self.assertIn("livo_system", runner.tmux_sessions)
+        self.assertIn("elevation_env", runner.docker_running)
+
+        # 3. Recoverable crashed recorder (tmux gone, lease & bag present): status marks recorder_recoverable=True & stop_recording recovers!
+        rec_crash = rec_mgr.start_recording(tag="crashed_rec", skip_live_preflight=True)
+        self.assertTrue(rec_crash.ok)
+        bag_crash = Path(rec_crash.bag_dir)
+        _create_synthetic_bag(bag_crash)
+        runner.tmux_sessions.pop("mppi_bag_record", None)  # Simulate unexpected recorder exit
+        st_crash = mgr.status()["live"]
+        self.assertFalse(st_crash["recorder_instance_verified"])
+        self.assertTrue(st_crash["recorder_recoverable"])
+        res_recover = rec_mgr.stop_recording()
+        self.assertTrue(res_recover.ok, res_recover.message)
+        self.assertIsNotNone(res_recover.verification)
+        self.assertFalse(self.store.load_recorder().active)
+        self.assertEqual(self.store.load().phase, "READY")
+
+        # 4. Rollback hands off ONLY a recorder matching exact `stack_run_id` without waiting on verification!
+        cur_state = self.store.load()
+        foreign_lease = RecorderLease(
+            active=True,
+            generation=99,
+            recorder_id="foreign_rec_01",
+            stack_run_id="other_run_id_xyz",
+            tmux_session="mppi_bag_record",
+            session_token="$99:1700000099",
+            bag_dir=str(self.tmp_path / "foreign_bag"),
+            profile="height_obstacle",
+        )
+        self.store.save_recorder(foreign_lease)
+        # Foreign recorder MUST NOT be handed off for `cur_state.run_id`!
+        self.assertIsNone(
+            rec_mgr.notify_stack_stopping_receipt(expected_stack_run_id=cur_state.run_id)
+        )
+        # Matching recorder IS handed off with structured receipt (non-blocking)!
+        matching_lease = RecorderLease(
+            active=True,
+            generation=100,
+            recorder_id="matched_rec_01",
+            stack_run_id=cur_state.run_id,
+            tmux_session="mppi_bag_record",
+            session_token="$100:1700000100",
+            bag_dir=str(self.tmp_path / "matched_bag"),
+            profile="height_obstacle",
+        )
+        self.store.save_recorder(matching_lease)
+        receipt = rec_mgr.notify_stack_stopping_receipt(expected_stack_run_id=cur_state.run_id)
+        self.assertIsNotNone(receipt)
+        self.assertEqual(receipt["status"], "dispatched")
+        self.assertEqual(receipt["recorder_id"], "matched_rec_01")
+        self.store.save_recorder(RecorderLease(generation=100))
+
+        # 5. Partial deactivate (controller_server timeout) -> FAULT latch + separated banner -> 2nd stop clears latch & advances stop_epoch!
+        probe.deactivate_status = "partial"
+        ep_before = self.store.load().stop_epoch
+        self.assertTrue(ctrl.trigger_stop())
+        evs_p = []
+        done_p = None
+        dl4 = time.monotonic() + 4.0
+        while time.monotonic() < dl4 and done_p is None:
+            try:
+                k, p = ctrl.events.get(timeout=0.05)
+                evs_p.append((k, p))
+                if k == "action_done" and p.get("action") == "stop":
+                    done_p = p
+            except Exception:
+                pass
+        self.assertIsNotNone(done_p)
+        self.assertFalse(done_p["ok"])
+        self.assertEqual(done_p["code"], "STOP_COMPLETED_WITH_FAULT")
+        self.assertEqual(self.store.load().phase, "FAULT")
+        self.assertEqual(runner.tmux_sessions, {})
+        self.assertEqual(runner.docker_running, {})
+        self.assertTrue(
+            any(
+                k == "nav_banner"
+                and "受管进程已退出" in p["text"]
+                and "停控未核实" in p["text"]
+                for k, p in evs_p
+            ),
+            evs_p,
+        )
+
+        # 2nd independent stop verifies 0 residuals, advances stop_epoch, clears FAULT -> IDLE!
+        probe.deactivate_status = "deactivated"
+        r_clear = mgr.stop()
+        self.assertTrue(r_clear.ok, r_clear.message)
+        self.assertEqual(self.store.load().phase, "IDLE")
+        self.assertGreater(self.store.load().stop_epoch, ep_before + 1)
+        r_fresh = mgr.start("height_obstacle", livo_wait_s=0.0, elevation_wait_s=0.0, readiness_timeout_s=3.0)
+        self.assertTrue(r_fresh.ok, r_fresh.message)
+        self.assertTrue(mgr.stop().ok)
+
+
 if __name__ == "__main__":
     unittest.main()

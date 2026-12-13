@@ -161,6 +161,7 @@ class RecorderLease:
     active: bool = False
     generation: int = 0
     recorder_id: Optional[str] = None
+    stack_run_id: Optional[str] = None
     tmux_session: Optional[str] = None
     session_token: Optional[str] = None
     bag_dir: Optional[str] = None

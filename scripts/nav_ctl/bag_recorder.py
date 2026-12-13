@@ -131,6 +131,7 @@ class BagRecorderManager:
         profile_override: Optional[str] = None,
         tag: Optional[str] = None,
         skip_live_preflight: bool = False,
+        require_stack_ready: bool = True,
     ) -> RecordActionResult:
         # 0. Pre-check tmux session tri-state OUTSIDE any lock!
         sess_state, _, sess_err = self.tmux.probe_session(RECORDER_TMUX_SESSION)
@@ -156,7 +157,16 @@ class BagRecorderManager:
                 "STACK_STOPPING_OR_FAULT",
                 f"当前导航栈处于 {stack_state.phase}（或正在停止），拒绝新建录包。",
             )
+        if stack_state.phase == "STARTING" or (
+            require_stack_ready and stack_state.phase != "READY"
+        ):
+            return RecordActionResult(
+                False,
+                "STACK_NOT_READY",
+                f"当前导航栈尚未就绪（阶段={stack_state.phase}）；标准录包仅在导航确认 READY 后可用。",
+            )
 
+        expected_stack_run_id = stack_state.run_id
         profile_name = profile_override or stack_state.profile
         if not profile_name:
             return RecordActionResult(
@@ -258,6 +268,23 @@ class BagRecorderManager:
                     "STACK_STOPPING_OR_FAULT",
                     "启动录包前检测到导航栈正在停机或处于故障态，已中止新建录包。",
                 )
+            if cur_stack.phase == "STARTING" or (
+                require_stack_ready and cur_stack.phase != "READY"
+            ):
+                return RecordActionResult(
+                    False,
+                    "STACK_NOT_READY",
+                    f"提交录包租约时导航栈已不再处于 READY（当前阶段={cur_stack.phase}），已拒绝新建录包。",
+                )
+            if (
+                expected_stack_run_id is not None
+                and cur_stack.run_id != expected_stack_run_id
+            ):
+                return RecordActionResult(
+                    False,
+                    "STACK_RUN_CHANGED",
+                    "预检期间导航栈运行实例已变更，已取消旧录包请求，请重新确认当前模式。",
+                )
             prev_lease = self.store.load_recorder()
             if prev_lease.active and not prev_lease.stopping:
                 return RecordActionResult(
@@ -270,6 +297,7 @@ class BagRecorderManager:
                 active=True,
                 generation=new_gen,
                 recorder_id=my_rec_id,
+                stack_run_id=cur_stack.run_id,
                 tmux_session=RECORDER_TMUX_SESSION,
                 session_token=None,
                 bag_dir=str(bag_dir),
@@ -282,6 +310,7 @@ class BagRecorderManager:
         manifest: Dict[str, object] = {
             "recorder_id": my_rec_id,
             "recorder_generation": new_gen,
+            "stack_run_id": lease.stack_run_id,
             "bag_name": bag_name,
             "bag_dir": str(bag_dir),
             "profile": spec.name,
@@ -339,7 +368,9 @@ class BagRecorderManager:
             cur_lease = self.store.load_recorder()
             if (
                 self.store.is_stop_requested()
-                or cur_stack.phase == "STOPPING"
+                or cur_stack.phase in ("STOPPING", "FAULT")
+                or (require_stack_ready and cur_stack.phase != "READY")
+                or (expected_stack_run_id is not None and cur_stack.run_id != expected_stack_run_id)
                 or cur_lease.recorder_id != my_rec_id
                 or cur_lease.stopping
             ):
@@ -396,21 +427,39 @@ class BagRecorderManager:
             details=details,
         )
 
-    def notify_stack_stopping_best_effort(self) -> Optional[str]:
+    def notify_stack_stopping_receipt(
+        self, *, expected_stack_run_id: Optional[str] = None
+    ) -> Optional[Dict[str, str]]:
         """100% non-blocking, exception-proof recorder handoff invoked AFTER stack teardown.
 
         Does ZERO synchronous tmux commands, ZERO recorder locks, and ZERO sleeps so slow tmux
         or ENOSPC on the recording disk can NEVER delay or abort stack shutdown.
+        When `expected_stack_run_id` is given (e.g. rollback), ONLY hands off a lease bound to that exact run!
         """
         try:
             lease = self.store.load_recorder()
             if not lease.active or not lease.recorder_id or not lease.tmux_session:
                 return None
+            if (
+                expected_stack_run_id is not None
+                and lease.stack_run_id != expected_stack_run_id
+            ):
+                return None
+            bag_dir_str = lease.bag_dir or ""
+            report_path_str = (
+                str(Path(bag_dir_str) / "bag_check_report.json") if bag_dir_str else ""
+            )
             if not lease.session_token:
-                return (
-                    f"录包租约 (id={lease.recorder_id[:8]}) 缺少实例 token，"
-                    "跳过自动发信号（请手动核查后执行 record stop）"
-                )
+                return {
+                    "status": "missing_token",
+                    "recorder_id": lease.recorder_id,
+                    "bag_dir": bag_dir_str,
+                    "report_path": report_path_str,
+                    "note": (
+                        f"录包租约 (id={lease.recorder_id[:8]}) 缺少实例 token，"
+                        "跳过自动发信号（请手动核查后执行 record stop）"
+                    ),
+                }
 
             bg_log = self.store.logs_dir / f"bag_finalize_{lease.recorder_id[:8]}.log"
             scripts_dir = str(self.project_root / "scripts")
@@ -435,19 +484,40 @@ class BagRecorderManager:
                     "--session-token",
                     lease.session_token,
                     "--bag-dir",
-                    lease.bag_dir or "",
+                    bag_dir_str,
                     "--send-sigint",
                 ],
                 env=env,
                 cwd=self.project_root,
                 log_file=bg_log,
             )
-            return (
+            note = (
                 f"已派发后台独立录包收尾与三栏验包任务 (id={lease.recorder_id[:8]}, token={lease.session_token})"
-                + (f"（目录：{lease.bag_dir}）" if lease.bag_dir else "")
+                + (f"（目录：{bag_dir_str}）" if bag_dir_str else "")
             )
+            return {
+                "status": "dispatched",
+                "recorder_id": lease.recorder_id,
+                "bag_dir": bag_dir_str,
+                "report_path": report_path_str,
+                "note": note,
+            }
         except Exception as exc:
-            return f"录包后台收尾触发异常（未影响导航停栈，请手动执行 record stop）：{exc}"
+            return {
+                "status": "error",
+                "recorder_id": "",
+                "bag_dir": "",
+                "report_path": "",
+                "note": f"录包后台收尾触发异常（未影响导航停栈，请手动执行 record stop）：{exc}",
+            }
+
+    def notify_stack_stopping_best_effort(
+        self, *, expected_stack_run_id: Optional[str] = None
+    ) -> Optional[str]:
+        receipt = self.notify_stack_stopping_receipt(
+            expected_stack_run_id=expected_stack_run_id
+        )
+        return receipt["note"] if receipt else None
 
     def run_detached_finalize(
         self,
@@ -558,17 +628,23 @@ class BagRecorderManager:
 
         rec_id = lease.recorder_id or "adopted_legacy"
         bag_dir_str = lease.bag_dir
-        if target_token:
+        early_exited = st == TriState.ABSENT and lease.active
+        if st == TriState.PRESENT and target_token:
             clean_exit = self._wait_for_recorder_token_exit(
                 target_token, timeout_s=flush_timeout_s
             )
         else:
             clean_exit = st == TriState.ABSENT
-        return self.finalize_by_recorder_id(
+        res = self.finalize_by_recorder_id(
             expected_recorder_id=rec_id,
             bag_dir=Path(bag_dir_str) if bag_dir_str else None,
             clean_stop=clean_exit,
         )
+        if early_exited:
+            res.details.insert(
+                0, "提示：受管录包进程此前已提前退出，已直接对留存数据完成租约收尾与三栏体检。"
+            )
+        return res
 
     def finalize_by_recorder_id(
         self,

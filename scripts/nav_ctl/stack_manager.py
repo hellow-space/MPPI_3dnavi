@@ -99,6 +99,8 @@ class StackActionResult:
     details: List[str] = field(default_factory=list)
     stop_safety: Optional[StopSafetyOutcome] = None
     recorder_note: Optional[str] = None
+    failure_category: Optional[str] = None  # cmd_vel_conflict | component_exited | readiness_timeout | user_aborted | launch_error
+    recorder_handoff: Optional[Dict[str, str]] = None
 
 
 class StackManager:
@@ -522,7 +524,7 @@ class StackManager:
         # Stage 4: Readiness gate (timed from Nav2 launch, streaming live missing items)
         _emit(f"[阶段 4/4] 开始就绪门禁校验（上限 {readiness_timeout_s:.0f}s，检查 5 个生命周期节点 + 传感器话题 + 唯一 /cmd_vel）...")
         nav_sess_for_pid = f"mppi_nav_{spec.nav_session_profile}"
-        ready_ok, ready_details, _ = self._wait_for_readiness(
+        ready_ok, ready_details, _, fail_cat = self._wait_for_readiness(
             spec,
             nav_session=nav_sess_for_pid,
             nav_token=nav_tok_for_ready,
@@ -536,7 +538,10 @@ class StackManager:
         if not ready_ok:
             reason = "; ".join(ready_details) or "就绪门禁超时"
             return self._rollback_failed_start(
-                my_run_id, f"就绪门禁未通过：{reason}", extra_details=ready_details
+                my_run_id,
+                f"就绪门禁未通过：{reason}",
+                extra_details=ready_details,
+                failure_category=fail_cat or "readiness_timeout",
             )
 
         notes = list(ready_details)
@@ -950,7 +955,8 @@ class StackManager:
             )
 
         # Step 4: Non-blocking detached recorder handoff AFTER stack teardown is completely finished!
-        recorder_note = self.recorder_mgr.notify_stack_stopping_best_effort()
+        recorder_handoff = self.recorder_mgr.notify_stack_stopping_receipt()
+        recorder_note = recorder_handoff["note"] if recorder_handoff else None
         if recorder_note:
             details.append(f"[录包独立后台收尾] {recorder_note}")
 
@@ -1043,6 +1049,7 @@ class StackManager:
                 details=details,
                 stop_safety=stop_safety,
                 recorder_note=recorder_note,
+                recorder_handoff=recorder_handoff,
             )
 
         return StackActionResult(
@@ -1052,6 +1059,7 @@ class StackManager:
             details=details,
             stop_safety=stop_safety,
             recorder_note=recorder_note,
+            recorder_handoff=recorder_handoff,
         )
 
     # ------------------------------------------------------------------
@@ -1251,7 +1259,7 @@ class StackManager:
                 required_live_topic_limits=(("/local_costmap/costmap", 1.5),),
             )
         )
-        ready_ok, ready_details, _ = self._wait_for_readiness(
+        ready_ok, ready_details, _, fail_cat = self._wait_for_readiness(
             spec_for_gate,
             nav_session=nav_session,
             nav_token=nav_tok,
@@ -1265,6 +1273,7 @@ class StackManager:
                 my_run_id,
                 "就绪门禁未通过：" + ("; ".join(ready_details) or "超时"),
                 extra_details=ready_details,
+                failure_category=fail_cat or "readiness_timeout",
             )
 
         with self.store.short_lock():
@@ -1337,7 +1346,18 @@ class StackManager:
 
         active_nav_sessions = [s for s in MANAGED_NAV_SESSIONS if s in live_tmux]
         active_livo_sessions = [s for s in MANAGED_LIVO_SESSIONS if s in live_tmux]
-        rec_running = RECORDER_TMUX_SESSION in live_tmux
+        rec_state, rec_cur_tok, _ = self.tmux.probe_session(RECORDER_TMUX_SESSION)
+        rec_running = rec_state == TriState.PRESENT
+        rec_instance_verified = bool(
+            rec_lease.active
+            and rec_lease.session_token
+            and rec_running
+            and rec_cur_tok == rec_lease.session_token
+        )
+        rec_recoverable = bool(
+            rec_lease.active and (rec_state == TriState.ABSENT) and rec_lease.bag_dir
+        )
+        rec_unclaimed = bool(rec_running and not rec_instance_verified)
 
         snap = self.ros_probe.snapshot(
             sample_topics=sample_topics,
@@ -1358,6 +1378,9 @@ class StackManager:
                 "livo_tmux_sessions": active_livo_sessions,
                 "elevation_container_running": d_state == TriState.PRESENT,
                 "recorder_tmux_running": rec_running,
+                "recorder_instance_verified": rec_instance_verified,
+                "recorder_recoverable": rec_recoverable,
+                "recorder_unclaimed": rec_unclaimed,
                 "disk_free_gb": round(disk_free_gb(bags_root), 2),
                 "unclaimed_resources": self._find_unclaimed_live_resources(state.owned),
             },
@@ -1754,11 +1777,52 @@ class StackManager:
             False, "INTERRUPTED_BY_STOP", f"启动已被「一键停止」打断并回撤：{msg}"
         )
 
+    def _capture_panes_before_rollback(self, owned: OwnedResources) -> Optional[Path]:
+        """Best-effort snapshot of tmux pane scrollback to disk before rollback closes windows."""
+        chunks: List[str] = []
+        for label, sname, tok in (
+            ("LIVO", owned.livo_tmux_session, owned.livo_session_token),
+            ("NAV", owned.nav_tmux_session, owned.nav_session_token),
+        ):
+            if not sname or not tok or ":" not in tok:
+                continue
+            sid = tok.split(":", 1)[0]
+            try:
+                lp = self.runner.run(
+                    ["tmux", "list-panes", "-s", "-t", sid, "-F", "#{pane_id}\t#{pane_title}"],
+                    timeout=2.0,
+                )
+                if lp.returncode != 0 or not lp.stdout.strip():
+                    continue
+                for line in lp.stdout.splitlines():
+                    parts = line.split("\t", 1)
+                    pid = parts[0].strip()
+                    ptitle = parts[1].strip() if len(parts) > 1 else pid
+                    cap = self.runner.run(
+                        ["tmux", "capture-pane", "-p", "-t", pid, "-S", "-120"],
+                        timeout=2.0,
+                    )
+                    if cap.returncode == 0 and cap.stdout.strip():
+                        chunks.append(f"=== {label} ({sname}) pane {pid} [{ptitle}] ===\n{cap.stdout.strip()}\n")
+            except Exception:
+                continue
+        if not chunks:
+            return None
+        try:
+            self.store.logs_dir.mkdir(parents=True, exist_ok=True)
+            stamp = utc_now_iso().replace(":", "").replace("-", "").replace("T", "_")[:15]
+            out_path = self.store.logs_dir / f"{stamp}_rollback_panes.log"
+            out_path.write_text("\n".join(chunks), encoding="utf-8")
+            return out_path
+        except OSError:
+            return None
+
     def _rollback_failed_start(
         self,
         expected_run_id: str,
         reason: str,
         extra_details: Optional[List[str]] = None,
+        failure_category: str = "launch_error",
     ) -> StackActionResult:
         with self.store.short_lock():
             state = self.store.load()
@@ -1767,6 +1831,7 @@ class StackManager:
                     False,
                     "INTERRUPTED_BY_STOP",
                     f"启动失败回滚前已被新操作接管（原原因：{reason}）",
+                    failure_category="user_aborted",
                 )
             owned = OwnedResources(**state.owned.__dict__)
             state.in_flight_stage = None
@@ -1775,6 +1840,10 @@ class StackManager:
             self.store.save(state)
 
         rollback_notes: List[str] = list(extra_details or [])
+        pane_log = self._capture_panes_before_rollback(owned)
+        if pane_log is not None:
+            rollback_notes.append(f"回撤前已留存终端窗口日志：{pane_log}")
+
         remaining = OwnedResources()
 
         if owned.nav_tmux_session:
@@ -1819,6 +1888,14 @@ class StackManager:
                 remaining.livo_tmux_session = owned.livo_tmux_session
                 remaining.livo_session_token = owned.livo_session_token
 
+        # Non-blocking decoupled handoff ONLY for a managed recorder bound to THIS exact run_id!
+        rec_handoff = self.recorder_mgr.notify_stack_stopping_receipt(
+            expected_stack_run_id=expected_run_id
+        )
+        rec_note = rec_handoff["note"] if rec_handoff else None
+        if rec_note:
+            rollback_notes.append(f"[录包独立后台收尾] {rec_note}")
+
         with self.store.short_lock():
             cur = self.store.load()
             if cur.run_id == expected_run_id:
@@ -1831,7 +1908,15 @@ class StackManager:
                 cur.owned = remaining
                 self.store.save(cur)
 
-        return StackActionResult(False, "START_FAILED", reason, details=rollback_notes)
+        return StackActionResult(
+            False,
+            "START_FAILED",
+            reason,
+            details=rollback_notes,
+            recorder_note=rec_note,
+            failure_category=failure_category,
+            recorder_handoff=rec_handoff,
+        )
 
     def _wait_for_readiness(
         self,
@@ -1842,7 +1927,7 @@ class StackManager:
         timeout_s: float,
         should_abort: Callable[[], bool],
         progress_cb: Optional[Callable[[str], None]] = None,
-    ) -> tuple[bool, List[str], Optional[RosGraphSnapshot]]:
+    ) -> tuple[bool, List[str], Optional[RosGraphSnapshot], Optional[str]]:
         t0 = time.monotonic()
         effective_timeout = max(3.0, timeout_s)
         deadline = t0 + effective_timeout
@@ -1850,10 +1935,21 @@ class StackManager:
         last_issues: List[str] = []
         age_limits = dict(spec.required_live_topic_limits)
         poll_idx = 0
+        warned_imminent_rollback = False
 
         while time.monotonic() < deadline:
             if should_abort():
-                return False, ["收到停止请求"], last_snap
+                return False, ["收到停止请求"], last_snap, "user_aborted"
+
+            if nav_token:
+                nav_st, _ = self.tmux.probe_token_alive(nav_token)
+                if nav_st == TriState.ABSENT:
+                    return (
+                        False,
+                        [f"受管导航会话 {nav_session} ({nav_token}) 在就绪前已意外退出"],
+                        last_snap,
+                        "component_exited",
+                    )
 
             poll_idx += 1
             snap = self.ros_probe.snapshot(
@@ -1875,14 +1971,19 @@ class StackManager:
                         f"{p.node_full_name}[gid={p.endpoint_gid[:8] or '?'},PID={p.local_pids or '未知'}]"
                         for p in snap.unknown_cmd_vel_publishers
                     )
-                    return False, [f"发现非受管 /cmd_vel 发布端点：{unk}"], snap
+                    return False, [f"发现非受管 /cmd_vel 发布端点：{unk}"], snap, "cmd_vel_conflict"
 
                 if snap.duplicate_expected_cmd_vel_publishers:
                     dup = ", ".join(
                         f"{p.node_full_name}[gid={p.endpoint_gid[:8] or '?'},PID={p.local_pids or '未知'}]"
                         for p in snap.cmd_vel_publishers
                     )
-                    return False, [f"检测到多个同名 /keep_alive_zero 发布端点（破坏唯一性）：{dup}"], snap
+                    return (
+                        False,
+                        [f"检测到多个同名 /keep_alive_zero 发布端点（破坏唯一性）：{dup}"],
+                        snap,
+                        "cmd_vel_conflict",
+                    )
 
                 # NEVER relax multi-publisher gate even if one of the endpoints is still DDS-unresolved!
                 if snap.cmd_vel_endpoint_count > 1:
@@ -1890,7 +1991,12 @@ class StackManager:
                         f"{p.node_full_name}[gid={p.endpoint_gid[:8] or '?'}]"
                         for p in snap.cmd_vel_publishers
                     )
-                    return False, [f"检测到多个 /cmd_vel 发布端点（拒绝放宽多发布者门禁）：{multi}"], snap
+                    return (
+                        False,
+                        [f"检测到多个 /cmd_vel 发布端点（拒绝放宽多发布者门禁）：{multi}"],
+                        snap,
+                        "cmd_vel_conflict",
+                    )
 
                 if snap.unresolved_cmd_vel_publishers:
                     unres = ", ".join(
@@ -1916,6 +2022,7 @@ class StackManager:
                                     f"/keep_alive_zero 进程 PID={sole_pub.local_pids} 不属于本工具认领会话 {nav_session} (树 PID={pane_tree_pids})"
                                 ],
                                 snap,
+                                "cmd_vel_conflict",
                             )
 
                 not_active = [
@@ -1955,20 +2062,31 @@ class StackManager:
                             progress_cb(f"[就绪检查 {elapsed_ok:.1f}s/{effective_timeout:.0f}s] 全部门禁通过！")
                         except Exception:
                             pass
-                    return True, notes, snap
+                    return True, notes, snap, None
 
             last_issues = issues
             elapsed_now = time.monotonic() - t0
+            remaining_s = max(0.0, deadline - time.monotonic())
             if progress_cb is not None:
                 try:
                     progress_cb(
                         f"[就绪检查 {elapsed_now:.1f}s/{effective_timeout:.0f}s | 第 {poll_idx} 轮] "
                         + "；".join(issues)
                     )
+                    if (
+                        not warned_imminent_rollback
+                        and effective_timeout >= 20.0
+                        and 0.0 < remaining_s <= 15.0
+                    ):
+                        warned_imminent_rollback = True
+                        progress_cb(
+                            f"[ATTENTION] 就绪等待将在约 {remaining_s:.0f}s 后超时并自动回撤全部受管组件"
+                            f"（防止 Nav2 后续自动激活）；当前仍缺失：{'；'.join(issues)}"
+                        )
                 except Exception:
                     pass
             if not interruptible_sleep(1.0, should_abort):
-                return False, ["收到停止请求"], last_snap
+                return False, ["收到停止请求"], last_snap, "user_aborted"
 
         # Preserve full last-probe diagnostics so operator can inspect root cause after rollback!
         elapsed_final = time.monotonic() - t0
@@ -1987,4 +2105,4 @@ class StackManager:
                     timeout_diagnostics.append(
                         f"末轮话题快照 {topic}: discovered={tf.discovered}, frames={tf.messages_observed}, age={tf.latest_age_s}s, basis={tf.freshness_basis}"
                     )
-        return False, timeout_diagnostics, last_snap
+        return False, timeout_diagnostics, last_snap, "readiness_timeout"

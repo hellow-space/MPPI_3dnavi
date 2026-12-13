@@ -57,6 +57,7 @@ class PanelController:
         self._start_busy = False
         self._stop_active_count = 0
         self._ui_stop_seq = 0  # Non-blocking in-process monotonic stop sequence (never waits on file lock!)
+        self._bag_watch_seq = 0  # Monotonic bag report token so older watchers never overwrite newer bags!
         self._rec_busy = False
         self._status_busy = False
 
@@ -74,6 +75,48 @@ class PanelController:
             return log_path
         except OSError:
             return None
+
+    def _next_bag_watch_seq(self) -> int:
+        with self._lock:
+            self._bag_watch_seq += 1
+            return self._bag_watch_seq
+
+    def _start_detached_bag_watch(self, bag_dir: Path, *, watch_seq: int) -> None:
+        threading.Thread(
+            target=self._watch_detached_bag_report,
+            args=(bag_dir, watch_seq),
+            name="panel-bag-watch",
+            daemon=True,
+        ).start()
+
+    def _format_start_failure_banner(self, res: StackActionResult, log_path: Optional[Path]) -> str:
+        cat_map = {
+            "cmd_vel_conflict": "速度发布冲突",
+            "component_exited": "受管组件提前退出",
+            "readiness_timeout": "就绪门禁超时",
+            "user_aborted": "用户中止",
+            "launch_error": "组件启动失败",
+        }
+        cat_lbl = cat_map.get(res.failure_category or "", res.code)
+        missing_hint = res.message
+        if len(missing_hint) > 95:
+            missing_hint = missing_hint[:92] + "..."
+        log_hint = f"；日志：{log_path.name}" if log_path else ""
+        if res.code == "START_FAILED":
+            return f"导航启动失败（{cat_lbl}）：{missing_hint}；已自动回撤{log_hint}"
+        return f"启动未执行（{res.code}）：{missing_hint}{log_hint}"
+
+    def _format_stop_fault_banner(self, res: StackActionResult) -> str:
+        ss = res.stop_safety
+        if ss is not None and ss.process_teardown_ok and not ss.stop_control_verified:
+            return (
+                "受管进程已退出（0残留） / 停控未核实 — 故障已锁存；"
+                "请确认现场后再次点击「一键停止全部导航栈」做独立复核并清锁（非物理停稳确认）"
+            )
+        msg = res.message
+        if len(msg) > 105:
+            msg = msg[:102] + "..."
+        return f"停机存在未确认项或残留故障（已锁存）：{msg}"
 
     def _emit_busy(self) -> None:
         with self._lock:
@@ -166,6 +209,15 @@ class PanelController:
                     return
 
                 _progress(f"开始启动 {PROFILES[profile].label if profile in PROFILES else profile}...")
+                self.events.put(
+                    (
+                        "nav_banner",
+                        {
+                            "level": "info",
+                            "text": f"正在启动 {PROFILES[profile].label if profile in PROFILES else profile}，就绪门禁通过前不会放行标准录包...",
+                        },
+                    )
+                )
                 res: StackActionResult = self.stack_mgr.start(
                     profile,
                     livo_wait_s=self.livo_wait_s,
@@ -181,17 +233,53 @@ class PanelController:
                 for line in res.details:
                     collected.append(f"  - {line}")
                     self._emit_log(f"  • {line}")
-                self._write_action_log(f"start_{profile}", collected, 0 if res.ok else 1)
+                log_path = self._write_action_log(f"start_{profile}", collected, 0 if res.ok else 1)
+                if res.ok:
+                    self.events.put(
+                        (
+                            "nav_banner",
+                            {
+                                "level": "ok",
+                                "text": f"{PROFILES[profile].label if profile in PROFILES else profile} 已确认就绪 (READY)，现在可开始托管录包。",
+                            },
+                        )
+                    )
+                else:
+                    self.events.put(
+                        (
+                            "nav_banner",
+                            {
+                                "level": "err",
+                                "text": self._format_start_failure_banner(res, log_path),
+                            },
+                        )
+                    )
+                    if res.recorder_handoff and res.recorder_handoff.get("bag_dir"):
+                        bdir = Path(res.recorder_handoff["bag_dir"])
+                        seq = self._next_bag_watch_seq()
+                        self.events.put(
+                            (
+                                "bag_report_pending",
+                                {
+                                    "bag_dir": str(bdir),
+                                    "report_path": str(bdir / "bag_check_report.json"),
+                                    "watch_seq": seq,
+                                },
+                            )
+                        )
+                        self._start_detached_bag_watch(bdir, watch_seq=seq)
                 self.events.put(("action_done", {"action": "start", "ok": res.ok, "code": res.code}))
             except LockBusyError as exc:
                 collected.append(f"[BUSY] {exc}")
                 self._emit_log(f"[BUSY] {exc}")
                 self._write_action_log(f"start_{profile}", collected, 2)
+                self.events.put(("nav_banner", {"level": "err", "text": f"启动仲裁忙：{exc}"}))
                 self.events.put(("action_done", {"action": "start", "ok": False, "code": "LOCK_BUSY"}))
             except Exception as exc:
                 collected.append(f"[EXCEPTION] {exc}")
                 self._emit_log(f"[启动异常] {exc}")
                 self._write_action_log(f"start_{profile}", collected, 1)
+                self.events.put(("nav_banner", {"level": "err", "text": f"启动异常：{exc}"}))
                 self.events.put(("action_done", {"action": "start", "ok": False, "code": "EXCEPTION"}))
             finally:
                 with self._lock:
@@ -203,11 +291,16 @@ class PanelController:
         threading.Thread(target=_worker, name="panel-start", daemon=False).start()
         return True
 
-    def _watch_detached_bag_report(self, bag_dir: Path, timeout_s: float = 45.0) -> None:
+    def _watch_detached_bag_report(
+        self, bag_dir: Path, watch_seq: int, timeout_s: float = 45.0
+    ) -> None:
         """Background daemon watcher for detached `_finalize-bag-bg` report (never blocks stop!)."""
         report_path = bag_dir / "bag_check_report.json"
         deadline = time.monotonic() + max(2.0, timeout_s)
         while time.monotonic() < deadline:
+            with self._lock:
+                if self._bag_watch_seq != watch_seq:
+                    return
             if report_path.is_file():
                 try:
                     raw = json.loads(report_path.read_text(encoding="utf-8"))
@@ -221,7 +314,19 @@ class PanelController:
                         data_analyzability=ColumnReport(**raw["data_analyzability"]),
                         anomaly_scan=ColumnReport(**raw["anomaly_scan"]),
                     )
+                    with self._lock:
+                        if self._bag_watch_seq != watch_seq:
+                            return
                     self.events.put(("bag_report", rep))
+                    self.events.put(
+                        (
+                            "rec_banner",
+                            {
+                                "level": "ok" if not rep.has_failure() else "err",
+                                "text": f"后台验包完成：{bag_dir.name}（文件={rep.file_integrity.verdict} / 可分析={rep.data_analyzability.verdict} / 异常={rep.anomaly_scan.verdict}）",
+                            },
+                        )
+                    )
                     self._emit_log(
                         f"[后台自动验包完成] 文件={rep.file_integrity.verdict} | "
                         f"可分析={rep.data_analyzability.verdict} | 异常={rep.anomaly_scan.verdict} | "
@@ -232,6 +337,9 @@ class PanelController:
                     # File may still be mid-write if not atomic; retry briefly
                     pass
             time.sleep(0.4)
+        with self._lock:
+            if self._bag_watch_seq != watch_seq:
+                return
         self.events.put(
             (
                 "bag_report_pending_timeout",
@@ -257,13 +365,25 @@ class PanelController:
         pending_bag_dir: Optional[Path] = (
             Path(rec_lease.bag_dir) if (rec_lease.active and rec_lease.bag_dir) else None
         )
+        watch_seq: Optional[int] = None
         if pending_bag_dir is not None:
+            watch_seq = self._next_bag_watch_seq()
             self.events.put(
                 (
                     "bag_report_pending",
                     {
                         "bag_dir": str(pending_bag_dir),
                         "report_path": str(pending_bag_dir / "bag_check_report.json"),
+                        "watch_seq": watch_seq,
+                    },
+                )
+            )
+            self.events.put(
+                (
+                    "rec_banner",
+                    {
+                        "level": "info",
+                        "text": f"全停已独立派发录包收尾与验包：{pending_bag_dir.name}（不阻塞停栈）",
                     },
                 )
             )
@@ -289,18 +409,35 @@ class PanelController:
                     collected.append(f"  - {line}")
                     self._emit_log(f"  • {line}")
                 self._write_action_log("stop_all", collected, 0 if res.ok else 1)
+                if res.ok:
+                    self.events.put(
+                        (
+                            "nav_banner",
+                            {
+                                "level": "ok",
+                                "text": "受管导航栈已安全关闭并核验 0 残留（当前 IDLE；软件停机非物理急停）。",
+                            },
+                        )
+                    )
+                else:
+                    self.events.put(
+                        (
+                            "nav_banner",
+                            {"level": "err", "text": self._format_stop_fault_banner(res)},
+                        )
+                    )
                 self.events.put(("action_done", {"action": "stop", "ok": res.ok, "code": res.code}))
-                if pending_bag_dir is not None:
-                    threading.Thread(
-                        target=self._watch_detached_bag_report,
-                        args=(pending_bag_dir,),
-                        name="panel-bag-watch",
-                        daemon=True,
-                    ).start()
+                target_bag = pending_bag_dir
+                if target_bag is None and res.recorder_handoff and res.recorder_handoff.get("bag_dir"):
+                    target_bag = Path(res.recorder_handoff["bag_dir"])
+                if target_bag is not None:
+                    seq = watch_seq if watch_seq is not None else self._next_bag_watch_seq()
+                    self._start_detached_bag_watch(target_bag, watch_seq=seq)
             except Exception as exc:
                 collected.append(f"[EXCEPTION] {exc}")
                 self._emit_log(f"[停机异常] {exc}")
                 self._write_action_log("stop_all", collected, 1)
+                self.events.put(("nav_banner", {"level": "err", "text": f"停机异常：{exc}"}))
                 self.events.put(("action_done", {"action": "stop", "ok": False, "code": "EXCEPTION"}))
             finally:
                 with self._lock:
@@ -333,6 +470,47 @@ class PanelController:
                     collected.append(line)
                     self._emit_log(f"  • {line}")
                 self._write_action_log("record_start", collected, 0 if res.ok else 1)
+                if res.ok and res.bag_dir:
+                    self._next_bag_watch_seq()  # Invalidate any older bag watcher
+                    bpath = Path(res.bag_dir)
+                    self.events.put(
+                        (
+                            "rec_banner",
+                            {
+                                "level": "ok",
+                                "text": f"录包已启动：{bpath.name}（停录后自动生成三栏体检报告）",
+                            },
+                        )
+                    )
+                    self.events.put(
+                        (
+                            "bag_report_none",
+                            {
+                                "label": "录包中(待停录)",
+                                "path_text": f"当前录制目录：{bpath}",
+                            },
+                        )
+                    )
+                else:
+                    self._next_bag_watch_seq()
+                    self.events.put(
+                        (
+                            "rec_banner",
+                            {
+                                "level": "warn",
+                                "text": f"录包未启动（{res.code}）：{res.message}",
+                            },
+                        )
+                    )
+                    self.events.put(
+                        (
+                            "bag_report_none",
+                            {
+                                "label": "未生成",
+                                "path_text": f"最近录包尝试未生成包（{res.code}）",
+                            },
+                        )
+                    )
                 self.events.put(
                     ("action_done", {"action": "record_start", "ok": res.ok, "code": res.code})
                 )
@@ -340,6 +518,7 @@ class PanelController:
                 collected.append(f"[EXCEPTION] {exc}")
                 self._emit_log(f"[开始录包异常] {exc}")
                 self._write_action_log("record_start", collected, 1)
+                self.events.put(("rec_banner", {"level": "err", "text": f"开始录包异常：{exc}"}))
             finally:
                 with self._lock:
                     self._rec_busy = False
@@ -360,6 +539,7 @@ class PanelController:
         def _worker() -> None:
             collected: List[str] = [f"action=record_stop adopt_legacy={adopt_legacy}"]
             rec_lease = self.store.load_recorder()
+            seq = self._next_bag_watch_seq()
             if rec_lease.bag_dir:
                 self.events.put(
                     (
@@ -367,6 +547,16 @@ class PanelController:
                         {
                             "bag_dir": rec_lease.bag_dir,
                             "report_path": str(Path(rec_lease.bag_dir) / "bag_check_report.json"),
+                            "watch_seq": seq,
+                        },
+                    )
+                )
+                self.events.put(
+                    (
+                        "rec_banner",
+                        {
+                            "level": "info",
+                            "text": f"正在收尾并三栏验包：{Path(rec_lease.bag_dir).name}（不影响导航栈运行）...",
                         },
                     )
                 )
@@ -384,6 +574,36 @@ class PanelController:
                     self._emit_log(line)
                 if res.verification is not None:
                     self.events.put(("bag_report", res.verification))
+                    rep = res.verification
+                    bname = Path(rep.bag_dir).name
+                    self.events.put(
+                        (
+                            "rec_banner",
+                            {
+                                "level": "ok" if res.ok else "warn",
+                                "text": f"三栏体检完成：{bname}（文件={rep.file_integrity.verdict} / 可分析={rep.data_analyzability.verdict} / 异常={rep.anomaly_scan.verdict}）",
+                            },
+                        )
+                    )
+                else:
+                    self.events.put(
+                        (
+                            "rec_banner",
+                            {
+                                "level": "warn",
+                                "text": f"停录/验包未完成（{res.code}）：{res.message}",
+                            },
+                        )
+                    )
+                    self.events.put(
+                        (
+                            "bag_report_none",
+                            {
+                                "label": "未生成",
+                                "path_text": f"未生成验包报告（{res.code}）",
+                            },
+                        )
+                    )
                 self._write_action_log("record_stop", collected, 0 if res.ok else 1)
                 self.events.put(
                     ("action_done", {"action": "record_stop", "ok": res.ok, "code": res.code})
@@ -392,6 +612,7 @@ class PanelController:
                 collected.append(f"[EXCEPTION] {exc}")
                 self._emit_log(f"[停录验包异常] {exc}")
                 self._write_action_log("record_stop", collected, 1)
+                self.events.put(("rec_banner", {"level": "err", "text": f"停录验包异常：{exc}"}))
             finally:
                 with self._lock:
                     self._rec_busy = False
@@ -431,8 +652,19 @@ UI_PALETTE: Dict[str, str] = {
     "console_bg": "#0F172A",
     "console_fg": "#E2E8F0",
     "console_err": "#FCA5A5",
+    "console_warn": "#FCD34D",
     "console_stop": "#93C5FD",
 }
+
+
+def _banner_style(level: str) -> tuple[str, str, str]:
+    mapping = {
+        "ok": ("#065F46", "#ECFDF5", "#A7F3D0"),
+        "info": ("#1E40AF", "#EFF6FF", "#BFDBFE"),
+        "warn": ("#92400E", "#FFFBEB", "#FDE68A"),
+        "err": ("#991B1B", "#FEF2F2", "#FECACA"),
+    }
+    return mapping.get(level, ("#475569", "#F8FAFC", "#E2E8F0"))
 
 
 def _verdict_style(verdict: str) -> tuple[str, str, str]:
@@ -470,14 +702,28 @@ class NavControlPanelApp:
         self.controller = controller
         self.root = tk.Tk()
         self.root.title("MPPI 导航与录包控制面板")
-        self.root.geometry("880x720")
-        self.root.minsize(760, 620)
+        self.root.geometry("880x760")
+        self.root.minsize(760, 660)
         self.root.configure(bg=UI_PALETTE["canvas"])
 
         self.adopt_legacy_var = tk.BooleanVar(value=False)
         self.tag_var = tk.StringVar(value="")
 
+        # Strict UI button state machine inputs (reconciled from BOTH busy + live status!)
+        self._busy_state: Dict[str, bool] = {
+            "start_busy": False,
+            "stop_busy": False,
+            "rec_busy": False,
+            "status_busy": False,
+        }
+        self._last_phase: str = "IDLE"
+        self._rec_verified: bool = False
+        self._rec_recoverable: bool = False
+        self._rec_unclaimed: bool = False
+
         self._build_ui(scrolledtext)
+        self.adopt_legacy_var.trace_add("write", lambda *_: self._reconcile_buttons())
+        self._reconcile_buttons()
         self._closing = False
         self._poll_job: Optional[str] = None
         self._status_job: Optional[str] = None
@@ -497,7 +743,7 @@ class NavControlPanelApp:
             bd=0,
         )
         outer.pack(fill=tk.X, pady=pady)
-        inner = tk.Frame(outer, bg=UI_PALETTE["card"], padx=16, pady=12)
+        inner = tk.Frame(outer, bg=UI_PALETTE["card"], padx=16, pady=10)
         inner.pack(fill=tk.BOTH, expand=True)
         return outer, inner
 
@@ -739,6 +985,24 @@ class NavControlPanelApp:
             bg=P["card"],
         ).pack(side=tk.RIGHT)
 
+        # Persistent fixed-height navigation feedback banner (never shifts STOP or gets wiped by 5s refresh!)
+        nav_banner_box = tk.Frame(nav_card, bg=P["card"], height=28)
+        nav_banner_box.pack(fill=tk.X, pady=(8, 0))
+        nav_banner_box.pack_propagate(False)
+        b_fg, b_bg, b_bd = _banner_style("neutral")
+        self.nav_banner_lbl = tk.Label(
+            nav_banner_box,
+            text="导航状态：待机（点击上方按钮启动 2.5D 导航栈）",
+            font=(ui_font, 8, "bold"),
+            fg=b_fg,
+            bg=b_bg,
+            anchor="w",
+            padx=8,
+            highlightthickness=1,
+            highlightbackground=b_bd,
+        )
+        self.nav_banner_lbl.pack(fill=tk.BOTH, expand=True)
+
         # 3. Card 2: Recording & 3-Column Automated Bag Verification
         _, rec_card = self._make_card(body, pady=(0, 12))
 
@@ -797,7 +1061,7 @@ class NavControlPanelApp:
 
         self.btn_rec_stop = self._make_flat_button(
             rec_row,
-            text="■ 停录并验包",
+            text="■ 停录并验包（当前未录包）",
             command=lambda: self.controller.trigger_record_stop(
                 adopt_legacy=self.adopt_legacy_var.get()
             ),
@@ -812,9 +1076,27 @@ class NavControlPanelApp:
         )
         self.btn_rec_stop.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(6, 0))
 
+        # Persistent fixed-height recording feedback banner (retains preflight failure & missing topics across 5s refreshes!)
+        rec_banner_box = tk.Frame(rec_card, bg=P["card"], height=28)
+        rec_banner_box.pack(fill=tk.X, pady=(8, 0))
+        rec_banner_box.pack_propagate(False)
+        rb_fg, rb_bg, rb_bd = _banner_style("neutral")
+        self.rec_banner_lbl = tk.Label(
+            rec_banner_box,
+            text="录包状态：当前未录包（导航确认 READY 后可开始标准录包）",
+            font=(ui_font, 8, "bold"),
+            fg=rb_fg,
+            bg=rb_bg,
+            anchor="w",
+            padx=8,
+            highlightthickness=1,
+            highlightbackground=rb_bd,
+        )
+        self.rec_banner_lbl.pack(fill=tk.BOTH, expand=True)
+
         # Three independent verification tiles (always showing column name + verdict)
         verdict_row = tk.Frame(rec_card, bg=P["card"])
-        verdict_row.pack(fill=tk.X, pady=(10, 0))
+        verdict_row.pack(fill=tk.X, pady=(8, 0))
         verdict_row.columnconfigure(0, weight=1, uniform="verdict")
         verdict_row.columnconfigure(1, weight=1, uniform="verdict")
         verdict_row.columnconfigure(2, weight=1, uniform="verdict")
@@ -903,10 +1185,11 @@ class NavControlPanelApp:
             bd=0,
             padx=10,
             pady=8,
-            height=5,
+            height=4,
             state=tk.DISABLED,
         )
         self.log_box.tag_configure("err", foreground=P["console_err"])
+        self.log_box.tag_configure("warn", foreground=P["console_warn"])
         self.log_box.tag_configure("stop_hl", foreground=P["console_stop"])
         self.log_box.pack(fill=tk.BOTH, expand=True)
 
@@ -947,6 +1230,8 @@ class NavControlPanelApp:
         tag = None
         if any(k in text for k in ("[ERROR]", "[WARN/FAULT]", "[EXCEPTION]", "停控未核实", "故障锁存")):
             tag = "err"
+        elif any(k in text for k in ("[ATTENTION]", "预检未通过", "未就绪")):
+            tag = "warn"
         elif any(k in text for k in ("[停机结果-", "[停机分段耗时]", "[后台自动验包完成]")):
             tag = "stop_hl"
 
@@ -965,11 +1250,28 @@ class NavControlPanelApp:
         self.log_box.delete("1.0", tk.END)
         self.log_box.configure(state=tk.DISABLED)
 
+    def _apply_nav_banner(self, payload: Dict[str, Any]) -> None:
+        level = str(payload.get("level") or "neutral")
+        text = str(payload.get("text") or "")
+        if len(text) > 120:
+            text = text[:117] + "..."
+        fg, bg, bd = _banner_style(level)
+        self.nav_banner_lbl.configure(text=text, fg=fg, bg=bg, highlightbackground=bd)
+
+    def _apply_rec_banner(self, payload: Dict[str, Any]) -> None:
+        level = str(payload.get("level") or "neutral")
+        text = str(payload.get("text") or "")
+        if len(text) > 120:
+            text = text[:117] + "..."
+        fg, bg, bd = _banner_style(level)
+        self.rec_banner_lbl.configure(text=text, fg=fg, bg=bg, highlightbackground=bd)
+
     def _apply_status(self, data: Dict[str, Any]) -> None:
         st = data.get("persisted_state") or {}
         live = data.get("live") or {}
         ros = data.get("ros") or {}
         phase = str(st.get("phase") or "IDLE")
+        self._last_phase = phase
         fg, bg, border = _phase_style(phase)
         self.phase_badge.configure(
             text=f"阶段: {phase}", fg=fg, bg=bg, highlightbackground=border
@@ -977,17 +1279,45 @@ class NavControlPanelApp:
         self.mode_lbl.configure(text=f"模式: {st.get('profile') or '无'}")
         self.disk_lbl.configure(text=f"磁盘余量: {live.get('disk_free_gb', '--')} GB")
 
+        rec_verified = bool(live.get("recorder_instance_verified"))
+        rec_recoverable = bool(live.get("recorder_recoverable"))
+        rec_unclaimed = bool(live.get("recorder_unclaimed"))
+        # Backward-compat fallback when mocked status dict only supplies recorder_tmux_running
+        if (
+            "recorder_instance_verified" not in live
+            and "recorder_recoverable" not in live
+            and bool(live.get("recorder_tmux_running"))
+        ):
+            rec_verified = True
+        self._rec_verified = rec_verified
+        self._rec_recoverable = rec_recoverable
+        self._rec_unclaimed = rec_unclaimed
+
         # Recording indicator uses neutral charcoal badge (never a second bright red competing with STOP!)
-        if live.get("recorder_tmux_running"):
+        if rec_verified:
             self.rec_badge.configure(
                 text="● 录包中", fg="#F8FAFC", bg="#334155", highlightbackground="#64748B"
             )
-            self.rec_card_status_lbl.configure(text="● 正在录包", fg="#0F172A")
+            self.rec_card_status_lbl.configure(text="● 正在录包（实例已核验）", fg="#0F172A")
+        elif rec_recoverable:
+            self.rec_badge.configure(
+                text="▲ 待收尾验包", fg="#92400E", bg="#FFFBEB", highlightbackground="#FDE68A"
+            )
+            self.rec_card_status_lbl.configure(
+                text="▲ 录包进程已退出（可点击「收尾并验包」）", fg="#92400E"
+            )
+        elif rec_unclaimed:
+            self.rec_badge.configure(
+                text="▲ 外部录包", fg="#92400E", bg="#FFFBEB", highlightbackground="#FDE68A"
+            )
+            self.rec_card_status_lbl.configure(
+                text="▲ 检测到外部未认领录包（需勾选 --adopt-legacy 才可接管）", fg="#92400E"
+            )
         else:
             self.rec_badge.configure(
-                text="○ 未录包", fg="#334155", bg="#E2E8F0", highlightbackground="#CBD5E1"
+                text="○ 当前未录包", fg="#334155", bg="#E2E8F0", highlightbackground="#CBD5E1"
             )
-            self.rec_card_status_lbl.configure(text="○ 待机", fg=UI_PALETTE["ink_secondary"])
+            self.rec_card_status_lbl.configure(text="○ 当前未录包", fg=UI_PALETTE["ink_secondary"])
 
         parts = [f"ROS_DOMAIN_ID={ros.get('ros_domain_id', '?')} ({ros.get('rmw_implementation', '?')})"]
         pubs = ros.get("cmd_vel_publishers") or []
@@ -1013,15 +1343,25 @@ class NavControlPanelApp:
         if len(summary) > 120:
             summary = summary[:117] + "..."
         self.live_detail_lbl.configure(text=summary)
+        self._reconcile_buttons()
+
+    def _apply_bag_report_none(self, info: Dict[str, Any]) -> None:
+        label = str(info.get("label") or "未生成")
+        fg, bg, border = _verdict_style("IDLE")
+        self.col_file_lbl.configure(text=f"文件完整性：{label}", fg=fg, bg=bg, highlightbackground=border)
+        self.col_data_lbl.configure(text=f"数据可分析性：{label}", fg=fg, bg=bg, highlightbackground=border)
+        self.col_anom_lbl.configure(text=f"异常快检：{label}", fg=fg, bg=bg, highlightbackground=border)
+        path_text = str(info.get("path_text") or "最近验包报告：未生成")
+        self.bag_report_path_lbl.configure(text=path_text)
 
     def _apply_bag_report_pending(self, info: Dict[str, Any], *, timed_out: bool = False) -> None:
-        tag = "后台验包中(请查落盘)" if timed_out else "验包中..."
+        tag = "后台验包中(请查落盘)" if timed_out else "收尾/验包中..."
         fg, bg, border = _verdict_style("WARN" if timed_out else "INDETERMINATE")
         self.col_file_lbl.configure(text=f"文件完整性：{tag}", fg=fg, bg=bg, highlightbackground=border)
         self.col_data_lbl.configure(text=f"数据可分析性：{tag}", fg=fg, bg=bg, highlightbackground=border)
         self.col_anom_lbl.configure(text=f"异常快检：{tag}", fg=fg, bg=bg, highlightbackground=border)
         rpath = info.get("report_path") or info.get("bag_dir") or "未知"
-        self.bag_report_path_lbl.configure(text=f"后台验包报告路径：{rpath}")
+        self.bag_report_path_lbl.configure(text=f"验包报告路径：{rpath}")
 
     def _apply_bag_report(self, report: BagVerificationReport) -> None:
         f_fg, f_bg, f_bd = _verdict_style(report.file_integrity.verdict)
@@ -1049,11 +1389,11 @@ class NavControlPanelApp:
             text=f"最近验包报告：{Path(report.bag_dir) / 'bag_check_report.json'}"
         )
 
-    def _apply_busy(self, busy: Dict[str, bool]) -> None:
+    def _reconcile_buttons(self) -> None:
         tk = self.tk
         P = UI_PALETTE
-        start_busy = bool(busy.get("start_busy"))
-        rec_busy = bool(busy.get("rec_busy"))
+        start_busy = bool(self._busy_state.get("start_busy"))
+        rec_busy = bool(self._busy_state.get("rec_busy"))
 
         for btn in (self.btn_start_ho, self.btn_start_hj):
             if start_busy:
@@ -1061,14 +1401,57 @@ class NavControlPanelApp:
             else:
                 btn.configure(state=tk.NORMAL, bg=P["primary_bg"], cursor="hand2")
 
-        for btn in (self.btn_rec_start, self.btn_rec_stop):
-            if rec_busy:
-                btn.configure(state=tk.DISABLED, bg="#F8FAFC", cursor="arrow")
-            else:
-                btn.configure(state=tk.NORMAL, bg=P["secondary_bg"], cursor="hand2")
+        # Standard recording start is enabled ONLY when stack is confirmed READY and no recording is active/recoverable!
+        can_rec_start = (
+            not rec_busy
+            and not start_busy
+            and self._last_phase == "READY"
+            and not self._rec_verified
+            and not self._rec_recoverable
+        )
+        if can_rec_start:
+            self.btn_rec_start.configure(
+                state=tk.NORMAL, text="● 开始录包", bg=P["secondary_bg"], cursor="hand2"
+            )
+        else:
+            why = (
+                "● 录包中"
+                if self._rec_verified
+                else ("● 请先收尾旧包" if self._rec_recoverable else "● 开始录包（需先 READY）")
+            )
+            self.btn_rec_start.configure(
+                state=tk.DISABLED, text=why, bg="#F8FAFC", cursor="arrow"
+            )
+
+        # Recording stop/finalize: NEVER hide recoverable crashed bags behind a grey button!
+        adopt = bool(self.adopt_legacy_var.get())
+        if rec_busy:
+            self.btn_rec_stop.configure(
+                state=tk.DISABLED, text="■ 正在停录/验包...", bg="#F8FAFC", cursor="arrow"
+            )
+        elif self._rec_verified:
+            self.btn_rec_stop.configure(
+                state=tk.NORMAL, text="■ 停录并验包", bg=P["secondary_bg"], cursor="hand2"
+            )
+        elif self._rec_recoverable:
+            self.btn_rec_stop.configure(
+                state=tk.NORMAL, text="■ 收尾并验包", bg=P["secondary_bg"], cursor="hand2"
+            )
+        elif adopt and self._rec_unclaimed:
+            self.btn_rec_stop.configure(
+                state=tk.NORMAL, text="■ 接管停录并验包", bg=P["secondary_bg"], cursor="hand2"
+            )
+        else:
+            self.btn_rec_stop.configure(
+                state=tk.DISABLED, text="■ 停录并验包（当前未录包）", bg="#F8FAFC", cursor="arrow"
+            )
 
         # Priority STOP button is NEVER disabled!
         self.btn_stop_all.configure(state=tk.NORMAL, bg=P["danger_bg"], cursor="hand2")
+
+    def _apply_busy(self, busy: Dict[str, bool]) -> None:
+        self._busy_state = dict(busy)
+        self._reconcile_buttons()
 
     def _on_close(self) -> None:
         self._closing = True
@@ -1088,8 +1471,14 @@ class NavControlPanelApp:
                 kind, payload = self.controller.events.get_nowait()
                 if kind == "log":
                     self._append_log(str(payload))
+                elif kind == "nav_banner":
+                    self._apply_nav_banner(payload)
+                elif kind == "rec_banner":
+                    self._apply_rec_banner(payload)
                 elif kind == "status":
                     self._apply_status(payload)
+                elif kind == "bag_report_none":
+                    self._apply_bag_report_none(payload)
                 elif kind == "bag_report_pending":
                     self._apply_bag_report_pending(payload, timed_out=False)
                 elif kind == "bag_report_pending_timeout":
