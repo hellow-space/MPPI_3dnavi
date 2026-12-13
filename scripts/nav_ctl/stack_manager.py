@@ -1554,11 +1554,13 @@ class StackManager:
                 self.runner.run(
                     [
                         "gnome-terminal",
+                        "--window",
                         "--title=LIVO SYSTEM",
                         "--",
-                        "bash",
-                        "-c",
-                        f"tmux attach-session -t {sid}",
+                        "tmux",
+                        "attach-session",
+                        "-t",
+                        sid,
                     ],
                     timeout=5.0,
                 )

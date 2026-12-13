@@ -161,7 +161,7 @@ run tmux respawn-pane -k -t "${LIVO_TARGET}:0.1" "$LIO_COMMAND"
 run sleep 2
 run tmux respawn-pane -k -t "${LIVO_TARGET}:0.2" "$PCL_COMMAND"
 if [[ "${MPPI_NAV_CTL_HEADLESS:-0}" != "1" ]]; then
-    run gnome-terminal --window --title='LIVO TIMING' -- bash -c "tmux attach-session -t $LIVO_TARGET"
+    run gnome-terminal --window --title='LIVO TIMING' -- tmux attach-session -t "$LIVO_TARGET"
 fi
 run sleep "$LIVO_WAIT_SECONDS"
 

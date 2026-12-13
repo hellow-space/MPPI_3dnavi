@@ -122,6 +122,6 @@ start_navigation_session() {
     if [[ "${MPPI_NAV_CTL_HEADLESS:-0}" != "1" ]]; then
         gnome-terminal --window \
             --title="MPPI Navigation ${label}" \
-            -- bash -lc "tmux attach-session -t ${session_target}"
+            -- tmux attach-session -t "${session_target}"
     fi
 }

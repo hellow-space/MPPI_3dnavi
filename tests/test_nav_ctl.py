@@ -2225,6 +2225,44 @@ class NavCtlUnitTest(unittest.TestCase):
             # Pane 2 (PCL) must NOT have been launched because stagger was interrupted after Pane 0
             pcl_cmds = [c for c in runner.commands if any("pcl_to_scan" in a for a in c)]
             self.assertEqual(pcl_cmds, [])
+
+            # Regression: LIVO & Nav2 gnome-terminal attach MUST invoke `tmux attach-session -t <sid>`
+            # directly WITHOUT `bash -c` / `bash -lc` (otherwise `$0`/`$1` tmux session IDs get expanded by bash!)
+            mgr_fast = StackManager(
+                PROJECT_ROOT,
+                self.store,
+                runner=runner,
+                ros_probe=probe,
+                recorder_mgr=rec,
+                livo_dir=self.livo_dir,
+                nav_stop_grace_s=0.15,
+                livo_stop_grace_s=0.15,
+                livo_pane_stagger_s=0.0,
+            )
+            old_headless = os.environ.get("MPPI_NAV_CTL_HEADLESS")
+            os.environ.pop("MPPI_NAV_CTL_HEADLESS", None)
+            try:
+                runner.commands.clear()
+                res_full = mgr_fast.start(
+                    "height_obstacle", livo_wait_s=0.0, elevation_wait_s=0.0, readiness_timeout_s=3.0
+                )
+                self.assertTrue(res_full.ok, res_full.message)
+                livo_gt = [
+                    c for c in runner.commands if c and c[0] == "gnome-terminal" and "--title=LIVO SYSTEM" in c
+                ]
+                self.assertEqual(len(livo_gt), 1, f"Expected 1 LIVO gnome-terminal call, got {livo_gt}")
+                self.assertNotIn("bash", livo_gt[0], f"LIVO gnome-terminal must not wrap $sid in bash -c: {livo_gt[0]}")
+                self.assertIn("tmux", livo_gt[0])
+                self.assertIn("attach-session", livo_gt[0])
+                self.assertTrue(livo_gt[0][-1].startswith("$"), f"Expected $sid target, got {livo_gt[0]}")
+                self.assertTrue(mgr_fast.stop().ok)
+            finally:
+                if old_headless is not None:
+                    os.environ["MPPI_NAV_CTL_HEADLESS"] = old_headless
+
+            nav_lib_text = (PROJECT_ROOT / "scripts/lib/navigation_session.bash").read_text(encoding="utf-8")
+            self.assertIn('-- tmux attach-session -t "${session_target}"', nav_lib_text)
+            self.assertNotIn('bash -lc "tmux attach-session -t ${session_target}"', nav_lib_text)
         finally:
             if old_mock is not None:
                 os.environ["MPPI_NAV_CTL_LIVO_MOCK_PANES"] = old_mock
