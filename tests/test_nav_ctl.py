@@ -3228,7 +3228,9 @@ class NavCtlUnitTest(unittest.TestCase):
         self.assertIn("livo_system", runner.tmux_sessions)
         self.assertIn("elevation_env", runner.docker_running)
 
-        # 3. Recoverable crashed recorder (tmux gone, lease & bag present): status marks recorder_recoverable=True & stop_recording recovers!
+        # 3. Recoverable crashed recorder (tmux gone, lease & bag present):
+        #    MUST release lease & produce 3-column report AND allow new recording,
+        #    while HONESTLY reporting `exited_before_stop` / `clean_stop=None` (NEVER fake SIGINT PASS!)
         rec_crash = rec_mgr.start_recording(tag="crashed_rec", skip_live_preflight=True)
         self.assertTrue(rec_crash.ok)
         bag_crash = Path(rec_crash.bag_dir)
@@ -3239,9 +3241,39 @@ class NavCtlUnitTest(unittest.TestCase):
         self.assertTrue(st_crash["recorder_recoverable"])
         res_recover = rec_mgr.stop_recording()
         self.assertTrue(res_recover.ok, res_recover.message)
+        self.assertEqual(res_recover.code, "BAG_VERIFIED_EARLY_EXIT")
         self.assertIsNotNone(res_recover.verification)
+        self.assertEqual(res_recover.verification.file_integrity.verdict, "WARN")
+        crash_manifest = json.loads((bag_crash / "run_manifest.json").read_text(encoding="utf-8"))
+        self.assertIsNone(crash_manifest["clean_stop"])
+        self.assertTrue(crash_manifest["process_exited"])
+        self.assertEqual(crash_manifest["stop_reason"], "exited_before_stop")
+        joined_crash_items = "\n".join(res_recover.verification.file_integrity.items)
+        self.assertIn("提前退出，停录方式未证实", joined_crash_items)
+        self.assertNotIn("SIGINT 优雅退出落盘", joined_crash_items)
         self.assertFalse(self.store.load_recorder().active)
         self.assertEqual(self.store.load().phase, "READY")
+
+        # Background detached finalize on already-absent recorder MUST share the exact same honest semantics!
+        rec_bg_crash = rec_mgr.start_recording(tag="bg_crashed_rec", skip_live_preflight=True)
+        self.assertTrue(rec_bg_crash.ok)
+        bag_bg_crash = Path(rec_bg_crash.bag_dir)
+        _create_synthetic_bag(bag_bg_crash)
+        bg_tok = self.store.load_recorder().session_token
+        runner.tmux_sessions.pop("mppi_bag_record", None)
+        res_bg_rec = rec_mgr.run_detached_finalize(
+            expected_recorder_id=rec_bg_crash.recorder_id,
+            session="mppi_bag_record",
+            session_token=bg_tok,
+            bag_dir=bag_bg_crash,
+            send_sigint=True,
+        )
+        self.assertEqual(res_bg_rec.code, "BAG_VERIFIED_EARLY_EXIT")
+        self.assertEqual(res_bg_rec.verification.file_integrity.verdict, "WARN")
+        bg_manifest = json.loads((bag_bg_crash / "run_manifest.json").read_text(encoding="utf-8"))
+        self.assertIsNone(bg_manifest["clean_stop"])
+        self.assertEqual(bg_manifest["stop_reason"], "exited_before_stop")
+        self.assertFalse(self.store.load_recorder().active)
 
         # 4. Rollback hands off ONLY a recorder matching exact `stack_run_id` without waiting on verification!
         cur_state = self.store.load()
@@ -3317,6 +3349,77 @@ class NavCtlUnitTest(unittest.TestCase):
         self.assertGreater(self.store.load().stop_epoch, ep_before + 1)
         r_fresh = mgr.start("height_obstacle", livo_wait_s=0.0, elevation_wait_s=0.0, readiness_timeout_s=3.0)
         self.assertTrue(r_fresh.ok, r_fresh.message)
+        self.assertTrue(mgr.stop().ok)
+
+        # 6. P1 Regression: hard `cmd_vel_conflict` rollback MUST NOT run tmux list-panes/capture-pane before teardown!
+        orig_run = runner.run
+        pane_capture_called = {"n": 0}
+
+        def _forbid_pane_capture(cmd, **kwargs):
+            if len(cmd) >= 2 and cmd[0] == "tmux" and (
+                cmd[1] == "capture-pane"
+                or (cmd[1] == "list-panes" and any("#{pane_title}" in a for a in cmd))
+            ):
+                pane_capture_called["n"] += 1
+                raise AssertionError(f"Hard cmd_vel_conflict MUST NOT capture panes before teardown: {cmd}")
+            return orig_run(cmd, **kwargs)
+
+        def _inject_conflict_after_nav():
+            if "mppi_nav_height_obstacle" in runner.tmux_sessions and not probe.extra_publishers:
+                probe.extra_publishers.append(
+                    PublisherEndpoint(
+                        node_full_name="/rogue_teleop",
+                        endpoint_gid="ff00112233445566",
+                        local_pids=[9999],
+                    )
+                )
+
+        runner.run = _forbid_pane_capture  # type: ignore[method-assign]
+        probe.on_snapshot_hook = _inject_conflict_after_nav
+        try:
+            r_conf = mgr.start(
+                "height_obstacle", livo_wait_s=0.0, elevation_wait_s=0.0, readiness_timeout_s=5.0
+            )
+            self.assertFalse(r_conf.ok)
+            self.assertEqual(r_conf.code, "START_FAILED")
+            self.assertEqual(r_conf.failure_category, "cmd_vel_conflict")
+            self.assertTrue(r_conf.rollback_complete)
+            self.assertEqual(pane_capture_called["n"], 0)
+            self.assertEqual(runner.tmux_sessions, {})
+            self.assertEqual(runner.docker_running, {})
+        finally:
+            runner.run = orig_run  # type: ignore[method-assign]
+            probe.on_snapshot_hook = None
+            probe.extra_publishers.clear()
+        self.assertTrue(mgr.stop().ok)
+
+        # 7. P2 Regression: partial rollback failure (docker stop fails) MUST show "回撤部分未退出" banner, NOT "已自动回撤"!
+        runner.fail_docker_stop = True
+        probe.future_stamp_topics = {"/elevation_mapping_node/elevation_map"}
+        try:
+            self.assertTrue(ctrl.trigger_start("height_obstacle"))
+            evs_part = []
+            done_part = None
+            dl5 = time.monotonic() + 6.0
+            while time.monotonic() < dl5 and done_part is None:
+                try:
+                    k, p = ctrl.events.get(timeout=0.05)
+                    evs_part.append((k, p))
+                    if k == "action_done" and p.get("action") == "start":
+                        done_part = p
+                except Exception:
+                    pass
+            self.assertIsNotNone(done_part)
+            self.assertFalse(done_part["ok"])
+            self.assertEqual(done_part["code"], "START_FAILED")
+            banners = [p["text"] for k, p in evs_part if k == "nav_banner"]
+            self.assertTrue(
+                any("回撤部分未退出" in b and "已自动回撤" not in b for b in banners),
+                f"Expected partial rollback warning banner, got {banners}",
+            )
+        finally:
+            runner.fail_docker_stop = False
+            probe.future_stamp_topics.clear()
         self.assertTrue(mgr.stop().ok)
 
 

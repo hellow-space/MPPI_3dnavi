@@ -249,7 +249,11 @@ class BagVerifier:
         else:
             items.append(f"目标盘剩余空间：{free_gb:.2f} GB")
 
-        if manifest.get("clean_stop") is False:
+        stop_reason = manifest.get("stop_reason")
+        if stop_reason == "exited_before_stop":
+            escalate("WARN")
+            items.append("停录标记：提前退出，停录方式未证实（进入停录时进程已不存在，非本次 SIGINT 优雅停录）")
+        elif manifest.get("clean_stop") is False:
             escalate("FAIL")
             items.append("停录标记：不完整（recorder 超时未正常退出，metadata 或尾部数据可能缺失）")
         elif manifest.get("clean_stop") is True:

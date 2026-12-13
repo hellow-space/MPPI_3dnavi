@@ -103,7 +103,12 @@ class PanelController:
             missing_hint = missing_hint[:92] + "..."
         log_hint = f"；日志：{log_path.name}" if log_path else ""
         if res.code == "START_FAILED":
-            return f"导航启动失败（{cat_lbl}）：{missing_hint}；已自动回撤{log_hint}"
+            if res.rollback_complete:
+                return f"导航启动失败（{cat_lbl}）：{missing_hint}；已自动回撤{log_hint}"
+            return (
+                f"导航启动失败（{cat_lbl}）：{missing_hint}；"
+                f"回撤部分未退出（仍保留认领），请立即点击「一键停止全部导航栈」重试{log_hint}"
+            )
         return f"启动未执行（{res.code}）：{missing_hint}{log_hint}"
 
     def _format_stop_fault_banner(self, res: StackActionResult) -> str:

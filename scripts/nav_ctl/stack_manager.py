@@ -101,6 +101,7 @@ class StackActionResult:
     recorder_note: Optional[str] = None
     failure_category: Optional[str] = None  # cmd_vel_conflict | component_exited | readiness_timeout | user_aborted | launch_error
     recorder_handoff: Optional[Dict[str, str]] = None
+    rollback_complete: bool = True
 
 
 class StackManager:
@@ -1777,30 +1778,39 @@ class StackManager:
             False, "INTERRUPTED_BY_STOP", f"启动已被「一键停止」打断并回撤：{msg}"
         )
 
-    def _capture_panes_before_rollback(self, owned: OwnedResources) -> Optional[Path]:
-        """Best-effort snapshot of tmux pane scrollback to disk before rollback closes windows."""
+    def _capture_panes_before_rollback(
+        self, owned: OwnedResources, *, total_budget_s: float = 1.5
+    ) -> Optional[Path]:
+        """Bounded best-effort snapshot of tmux pane scrollback ONLY for non-conflict timeouts."""
+        deadline = time.monotonic() + max(0.3, total_budget_s)
         chunks: List[str] = []
         for label, sname, tok in (
             ("LIVO", owned.livo_tmux_session, owned.livo_session_token),
             ("NAV", owned.nav_tmux_session, owned.nav_session_token),
         ):
+            if time.monotonic() >= deadline:
+                break
             if not sname or not tok or ":" not in tok:
                 continue
             sid = tok.split(":", 1)[0]
             try:
+                rem = max(0.2, deadline - time.monotonic())
                 lp = self.runner.run(
                     ["tmux", "list-panes", "-s", "-t", sid, "-F", "#{pane_id}\t#{pane_title}"],
-                    timeout=2.0,
+                    timeout=min(0.8, rem),
                 )
                 if lp.returncode != 0 or not lp.stdout.strip():
                     continue
                 for line in lp.stdout.splitlines():
+                    if time.monotonic() >= deadline:
+                        break
                     parts = line.split("\t", 1)
                     pid = parts[0].strip()
                     ptitle = parts[1].strip() if len(parts) > 1 else pid
+                    rem2 = max(0.2, deadline - time.monotonic())
                     cap = self.runner.run(
                         ["tmux", "capture-pane", "-p", "-t", pid, "-S", "-120"],
-                        timeout=2.0,
+                        timeout=min(0.6, rem2),
                     )
                     if cap.returncode == 0 and cap.stdout.strip():
                         chunks.append(f"=== {label} ({sname}) pane {pid} [{ptitle}] ===\n{cap.stdout.strip()}\n")
@@ -1840,9 +1850,12 @@ class StackManager:
             self.store.save(state)
 
         rollback_notes: List[str] = list(extra_details or [])
-        pane_log = self._capture_panes_before_rollback(owned)
-        if pane_log is not None:
-            rollback_notes.append(f"回撤前已留存终端窗口日志：{pane_log}")
+        # NEVER delay hard safety conflict (`cmd_vel_conflict`) teardown with synchronous tmux log capture!
+        # Bounded pane snapshot is ONLY taken for ordinary `readiness_timeout` with a strict total wall budget.
+        if failure_category == "readiness_timeout":
+            pane_log = self._capture_panes_before_rollback(owned, total_budget_s=1.5)
+            if pane_log is not None:
+                rollback_notes.append(f"回撤前已留存终端窗口日志：{pane_log}")
 
         remaining = OwnedResources()
 
@@ -1916,6 +1929,7 @@ class StackManager:
             recorder_note=rec_note,
             failure_category=failure_category,
             recorder_handoff=rec_handoff,
+            rollback_complete=not remaining.any_claimed(),
         )
 
     def _wait_for_readiness(

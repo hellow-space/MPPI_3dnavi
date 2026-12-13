@@ -571,15 +571,22 @@ class BagRecorderManager:
                     recorder_id=expected_recorder_id,
                 )
 
-        clean = (
-            True
-            if st_inst == TriState.ABSENT
-            else self._wait_for_recorder_token_exit(session_token, timeout_s=flush_timeout_s)
-        )
+        if st_inst == TriState.ABSENT:
+            return self.finalize_by_recorder_id(
+                expected_recorder_id=expected_recorder_id,
+                bag_dir=bag_dir,
+                clean_stop=None,
+                process_exited=True,
+                stop_reason="exited_before_stop",
+            )
+
+        clean = self._wait_for_recorder_token_exit(session_token, timeout_s=flush_timeout_s)
         return self.finalize_by_recorder_id(
             expected_recorder_id=expected_recorder_id,
             bag_dir=bag_dir,
             clean_stop=clean,
+            process_exited=clean,
+            stop_reason="sigint_clean" if clean else "sigint_timeout",
         )
 
     def stop_recording(
@@ -629,37 +636,56 @@ class BagRecorderManager:
         rec_id = lease.recorder_id or "adopted_legacy"
         bag_dir_str = lease.bag_dir
         early_exited = st == TriState.ABSENT and lease.active
+        if early_exited:
+            res = self.finalize_by_recorder_id(
+                expected_recorder_id=rec_id,
+                bag_dir=Path(bag_dir_str) if bag_dir_str else None,
+                clean_stop=None,
+                process_exited=True,
+                stop_reason="exited_before_stop",
+            )
+            res.details.insert(
+                0,
+                "提示：受管录包进程在进入停录前已提前退出（停录方式/退出码未证实，非本次 SIGINT 优雅停录），已释放旧租约并完成留存数据三栏体检。",
+            )
+            return res
+
         if st == TriState.PRESENT and target_token:
             clean_exit = self._wait_for_recorder_token_exit(
                 target_token, timeout_s=flush_timeout_s
             )
         else:
-            clean_exit = st == TriState.ABSENT
-        res = self.finalize_by_recorder_id(
+            clean_exit = False
+        return self.finalize_by_recorder_id(
             expected_recorder_id=rec_id,
             bag_dir=Path(bag_dir_str) if bag_dir_str else None,
             clean_stop=clean_exit,
+            process_exited=clean_exit,
+            stop_reason="sigint_clean" if clean_exit else "sigint_timeout",
         )
-        if early_exited:
-            res.details.insert(
-                0, "提示：受管录包进程此前已提前退出，已直接对留存数据完成租约收尾与三栏体检。"
-            )
-        return res
 
     def finalize_by_recorder_id(
         self,
         *,
         expected_recorder_id: str,
         bag_dir: Optional[Path],
-        clean_stop: bool,
+        clean_stop: Optional[bool],
+        process_exited: Optional[bool] = None,
+        stop_reason: Optional[str] = None,
     ) -> RecordActionResult:
         """Finalize manifest & 3-column check bound to `expected_recorder_id`.
 
-        - Never clears a newer recorder lease (`cur.recorder_id != expected_recorder_id`).
-        - If `!clean_stop` (recorder still hung), retains lease ownership so retry `record stop` works!
+        Separates `process_exited` (whether lease can be released for new recordings) from
+        `clean_stop` / `stop_reason` (whether SIGINT graceful shutdown was actually confirmed).
         """
+        exited = bool(clean_stop) if process_exited is None else bool(process_exited)
+        reason = stop_reason or (
+            "sigint_clean"
+            if clean_stop is True
+            else ("sigint_timeout" if clean_stop is False else "exited_before_stop")
+        )
         details: List[str] = []
-        if clean_stop:
+        if exited:
             self._clear_lease_if_matches(expected_recorder_id)
         else:
             details.append(
@@ -710,6 +736,8 @@ class BagRecorderManager:
 
         manifest_data["stopped_at"] = utc_now_iso()
         manifest_data["clean_stop"] = clean_stop
+        manifest_data["process_exited"] = exited
+        manifest_data["stop_reason"] = reason
         serialized = json.dumps(manifest_data, indent=2, ensure_ascii=False) + "\n"
         try:
             manifest_in_bag.write_text(serialized, encoding="utf-8")
@@ -732,7 +760,18 @@ class BagRecorderManager:
             details.append(f"保存验包报告文件失败（可能磁盘已满）：{exc}")
 
         details.append(text_report)
-        overall_ok = clean_stop and not report.has_failure()
+        if reason == "exited_before_stop":
+            overall_ok = exited and not report.has_failure()
+            return RecordActionResult(
+                overall_ok,
+                "BAG_VERIFIED_EARLY_EXIT" if overall_ok else "BAG_ISSUES_FOUND",
+                f"录包进程此前已提前退出（停录方式未证实），已释放旧租约并完成三栏体检（目录：{bag_dir}）。",
+                bag_dir=str(bag_dir),
+                recorder_id=expected_recorder_id,
+                details=details,
+                verification=report,
+            )
+        overall_ok = (clean_stop is True) and not report.has_failure()
         return RecordActionResult(
             overall_ok,
             "BAG_VERIFIED" if overall_ok else "BAG_ISSUES_FOUND",
