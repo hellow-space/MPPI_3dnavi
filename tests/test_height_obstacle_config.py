@@ -58,8 +58,8 @@ def main() -> None:
         assert layer["unknown_as_obstacle"] is False
         assert layer["rasterize_obstacle_cells"] is True
 
-    assert local["height_obstacle_layer"]["unknown_cluster_min_neighbors"] == 5
-    assert 0.0 < local["height_obstacle_layer"]["startup_unknown_ignore_radius"] <= 0.70
+    assert local["height_obstacle_layer"]["unknown_cluster_min_neighbors"] == 0
+    assert local["height_obstacle_layer"]["startup_unknown_ignore_radius"] == 0.0
     assert global_["height_obstacle_layer"]["unknown_cluster_min_neighbors"] == 0
     assert local["height_obstacle_layer"]["publish_height_difference"] is True
     assert global_["height_obstacle_layer"]["publish_height_difference"] is False

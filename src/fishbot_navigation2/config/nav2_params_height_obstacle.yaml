@@ -234,8 +234,8 @@ controller_server:
         jump_radius: 0.10
         max_height_jump: 0.30
         map_timeout: 1.0
-        # 未知区遮挡悬崖由 local_costmap 的 HeightObstacleLayer(足迹级) 负责；
-        # HeightJumpCritic 负责高程图过期/断流/异常时的即时 fail_flag 保护。
+        # 地图内未观测区域(NaN)按空地放行；仅对实测高差 >= max_height_jump 判障。
+        # HeightJumpCritic 负责高程图过期/断流/越界/异常时的即时 fail_flag 保护。
         unknown_is_traversable: true
         startup_unknown_enabled: true
         fixed_frame: "map"
@@ -255,7 +255,7 @@ local_costmap:
       resolution: 0.05
       footprint: "[ [0.6, 0.45], [0.6, -0.45], [-0.6, -0.45], [-0.6, 0.45] ]" # 增大足迹以容纳腿部晃动（外接半径 0.75 m）
       transform_tolerance: 0.2
-      # 高程差与连续未知区（遮挡悬崖）写入 254 致命障碍，完整投影到细栅格后再由 InflationLayer 膨胀。
+      # 仅对实测高差 >= 0.30 m 写入 254 致命障碍并投影到细栅格，再由 InflationLayer 膨胀；未观测(NaN)按空地处理。
       plugins: ["height_obstacle_layer", "inflation_layer"]
       height_obstacle_layer:
         plugin: "height_obstacle_layer::HeightObstacleLayer"
@@ -266,8 +266,8 @@ local_costmap:
         max_height_jump: 0.30
         map_timeout: 1.0
         unknown_as_obstacle: false
-        unknown_cluster_min_neighbors: 5
-        startup_unknown_ignore_radius: 0.65
+        unknown_cluster_min_neighbors: 0
+        startup_unknown_ignore_radius: 0.0
         rasterize_obstacle_cells: true
         publish_height_difference: true
         height_difference_topic: "/height_obstacle_layer/height_difference_map"
