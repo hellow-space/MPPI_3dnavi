@@ -5,6 +5,8 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass, field
 from typing import Any, Dict, List, Optional
 
+from .ros_network import NAVIGATION_NETWORK
+
 
 @dataclass(frozen=True)
 class ProfileSpec:
@@ -131,8 +133,9 @@ class RuntimeState:
     git_sha: Optional[str] = None
     git_dirty: bool = False
     params_file: Optional[str] = None
-    ros_domain_id: str = "42"
-    rmw_implementation: str = "rmw_cyclonedds_cpp"
+    ros_domain_id: str = NAVIGATION_NETWORK.domain_id
+    rmw_implementation: str = NAVIGATION_NETWORK.rmw
+    ros_localhost_only: Optional[str] = NAVIGATION_NETWORK.localhost_only
     started_at: Optional[str] = None
     updated_at: Optional[str] = None
     fault_reason: Optional[str] = None

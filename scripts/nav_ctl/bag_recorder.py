@@ -5,7 +5,6 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import datetime
 import json
-import os
 from pathlib import Path
 import re
 import shlex
@@ -21,6 +20,7 @@ from .models import (
     RECORDER_TMUX_SESSION,
     RecorderLease,
 )
+from . import ros_network
 from .ros_probe import RosProbe
 from .state_lock import StateStore, utc_now_iso
 from .system_adapters import (
@@ -82,13 +82,7 @@ class BagRecorderManager:
         self.store = store
         self.runner = runner or CommandRunner()
         self.tmux = TmuxAdapter(self.runner)
-        self.ros_domain_id = os.environ.get("ROS_DOMAIN_ID", "42")
-        self.rmw_implementation = os.environ.get("RMW_IMPLEMENTATION", "rmw_cyclonedds_cpp")
-        self.ros_probe = ros_probe or RosProbe(
-            self.project_root,
-            ros_domain_id=self.ros_domain_id,
-            rmw_implementation=self.rmw_implementation,
-        )
+        self.ros_probe = ros_probe or RosProbe(self.project_root)
         self.min_free_gb = min_free_gb
         self.verifier = BagVerifier()
 
@@ -178,6 +172,8 @@ class BagRecorderManager:
             return RecordActionResult(False, "INVALID_PROFILE", f"未知模式：{profile_name}")
 
         spec = PROFILES[profile_name]
+        # A topic-list override must never move the recorder off the running stack's network.
+        network = ros_network.NAVIGATION_NETWORK
         out_subdir = "nav_elevation" if spec.recording_profile == "elevation" else "nav_baseline"
         out_root = self.toolkit_root / "bags" / out_subdir
         out_root.mkdir(parents=True, exist_ok=True)
@@ -208,6 +204,7 @@ class BagRecorderManager:
             if spec.is_25d:
                 core_continuous.extend(["/cloud_registered", "/elevation_mapping_node/elevation_map"])
             snap = self.ros_probe.snapshot(
+                network=network,
                 sample_topics=core_continuous,
                 topic_age_limits=dict(spec.required_live_topic_limits),
                 sample_window_s=1.2,
@@ -322,8 +319,9 @@ class BagRecorderManager:
             "livo_build_id": stack_state.livo_build_id,
             "git_sha": git_sha,
             "git_dirty": git_dirty,
-            "ros_domain_id": self.ros_domain_id,
-            "rmw_implementation": self.rmw_implementation,
+            "ros_domain_id": network.domain_id,
+            "ros_localhost_only": network.localhost_only,
+            "rmw_implementation": network.rmw,
             "started_at": lease.started_at,
             "stopped_at": None,
             "clean_stop": None,
@@ -342,8 +340,7 @@ class BagRecorderManager:
         topics_quoted = " ".join(shlex.quote(t) for t in all_topics)
         rec_cmd = (
             f"{setup_chain} && "
-            f"export ROS_DOMAIN_ID={shlex.quote(self.ros_domain_id)} && "
-            f"export RMW_IMPLEMENTATION={shlex.quote(self.rmw_implementation)} && "
+            f"{network.shell_setup()} && "
             f"exec ros2 bag record --include-hidden-topics --output {shlex.quote(str(bag_dir))} {topics_quoted}"
         )
         ok_create, sess_tok, create_err = self.tmux.create_session_atomic(
@@ -463,7 +460,7 @@ class BagRecorderManager:
 
             bg_log = self.store.logs_dir / f"bag_finalize_{lease.recorder_id[:8]}.log"
             scripts_dir = str(self.project_root / "scripts")
-            env = os.environ.copy()
+            env = ros_network.NAVIGATION_NETWORK.child_env()
             env["PYTHONPATH"] = (
                 f"{scripts_dir}:{env['PYTHONPATH']}" if env.get("PYTHONPATH") else scripts_dir
             )

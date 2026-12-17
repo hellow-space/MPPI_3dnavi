@@ -14,7 +14,10 @@ import time
 from typing import Any, Dict, List, Optional
 
 from .bag_recorder import BagRecorderManager, RecordActionResult
-from .models import BagVerificationReport, ColumnReport, PROFILES
+from .models import (
+    BagVerificationReport, ColumnReport, CORE_LIFECYCLE_NODES, EXPECTED_CMD_VEL_PUBLISHER, PROFILES,
+)
+from .panel_bridge import PanelBridge
 from .stack_manager import StackActionResult, StackManager
 from .state_lock import LockBusyError, StateStore
 
@@ -53,6 +56,10 @@ class PanelController:
         self.readiness_timeout_s = readiness_timeout_s
         self.events: "queue.Queue[tuple[str, Any]]" = queue.Queue()
 
+        self.bridge = PanelBridge(
+            self.project_root / "scripts/cmd_vel_bridge.sh", self.store,
+            lambda: self.events.put(("bridge", None)), self._emit_log,
+        )
         self._lock = threading.Lock()
         self._start_busy = False
         self._stop_active_count = 0
@@ -149,6 +156,7 @@ class PanelController:
         def _worker() -> None:
             try:
                 data = self.stack_mgr.status()
+                self.bridge.refresh_external()
                 self.events.put(("status", data))
             except Exception as exc:
                 self._emit_log(f"[状态刷新异常] {exc}")
@@ -362,6 +370,7 @@ class PanelController:
         with self._lock:
             self._ui_stop_seq += 1
             self._stop_active_count += 1
+        self.bridge.stop()
         self.store.request_stop("panel_stop")
         self._emit_busy()
 
@@ -628,838 +637,653 @@ class PanelController:
         return True
 
 
-# Unified Light Industrial Workstation palette (restrained: neutral surfaces + 1 slate-blue primary + 1 danger red)
-UI_PALETTE: Dict[str, str] = {
-    "canvas": "#F3F5F8",
-    "card": "#FFFFFF",
-    "card_border": "#D8E0EA",
-    "divider": "#E5EAF1",
-    "header_bg": "#111827",
-    "header_fg": "#F8FAFC",
-    "header_muted": "#CBD5E1",
-    "telemetry_bg": "#E9EEF5",
-    "ink_primary": "#0F172A",
-    "ink_secondary": "#334155",
-    "ink_muted": "#475569",
-    "primary_bg": "#1E3A5F",
-    "primary_hover": "#2B4C7E",
-    "primary_active": "#162B47",
-    "primary_disabled_bg": "#94A3B8",
-    "secondary_bg": "#FFFFFF",
-    "secondary_hover": "#F1F5F9",
-    "secondary_active": "#E2E8F0",
-    "secondary_border": "#CBD5E1",
-    "danger_bg": "#DC2626",
-    "danger_hover": "#B91C1C",
-    "danger_active": "#991B1B",
-    "danger_text": "#991B1B",
-    "focus_ring": "#2563EB",
-    "console_bg": "#0F172A",
-    "console_fg": "#E2E8F0",
-    "console_err": "#FCA5A5",
-    "console_warn": "#FCD34D",
-    "console_stop": "#93C5FD",
+# View-only theme. Negative Tk font sizes are pixels: desktop and remote X servers
+# on the same Jetson can report very different physical DPI for the same resolution.
+INK = "#132F39"
+MUTED = "#526A74"
+PAPER = "#FFFFFF"
+CANVAS = "#EFF3F5"
+LINE = "#DAE4E7"
+TEAL = "#006F68"
+HEADER = "#102D37"
+CONSOLE = "#12262F"
+FONT = "Noto Sans CJK SC"
+TONES = {
+    "neutral": (MUTED, "#F1F5F7"),
+    "ok": ("#00685B", "#E0F6EF"),
+    "info": ("#215E85", "#E9F3FB"),
+    "warn": ("#905308", "#FFF2D7"),
+    "err": ("#AA2534", "#FFEBEE"),
+}
+PHASES = {
+    "IDLE": ("待机", "neutral"), "READY": ("已就绪", "ok"),
+    "STARTING": ("启动中", "warn"), "STOPPING": ("停止中", "warn"),
+    "FAULT": ("故障锁存", "err"),
+}
+VERDICTS = {
+    "PASS": ("通过", "ok"), "WARN": ("需关注", "warn"),
+    "FAIL": ("未通过", "err"), "INDETERMINATE": ("无法判定", "info"),
 }
 
 
-def _banner_style(level: str) -> tuple[str, str, str]:
-    mapping = {
-        "ok": ("#065F46", "#ECFDF5", "#A7F3D0"),
-        "info": ("#1E40AF", "#EFF6FF", "#BFDBFE"),
-        "warn": ("#92400E", "#FFFBEB", "#FDE68A"),
-        "err": ("#991B1B", "#FEF2F2", "#FECACA"),
-    }
-    return mapping.get(level, ("#475569", "#F8FAFC", "#E2E8F0"))
-
-
-def _verdict_style(verdict: str) -> tuple[str, str, str]:
-    """Returns (fg, bg, border) using low-saturation tinted surfaces with dark high-contrast ink."""
-    mapping = {
-        "PASS": ("#065F46", "#ECFDF5", "#A7F3D0"),
-        "WARN": ("#92400E", "#FFFBEB", "#FDE68A"),
-        "INDETERMINATE": ("#1E40AF", "#EFF6FF", "#BFDBFE"),
-        "FAIL": ("#991B1B", "#FEF2F2", "#FECACA"),
-    }
-    return mapping.get(verdict, ("#334155", "#F1F5F9", "#CBD5E1"))
-
-
-def _phase_style(phase: str) -> tuple[str, str, str]:
-    """Returns (fg, bg, border) for persisted stack phase pills."""
-    mapping = {
-        "IDLE": ("#334155", "#F1F5F9", "#CBD5E1"),
-        "STARTING": ("#92400E", "#FFFBEB", "#FDE68A"),
-        "READY": ("#065F46", "#ECFDF5", "#A7F3D0"),
-        "STOPPING": ("#991B1B", "#FEF2F2", "#FECACA"),
-        "FAULT": ("#991B1B", "#FEF2F2", "#FECACA"),
-    }
-    return mapping.get(phase, ("#334155", "#F1F5F9", "#CBD5E1"))
-
-
 class NavControlPanelApp:
-    """Clean Light-Industrial single-window Tkinter control panel (pure view over PanelController)."""
+    """Tk view of PanelController. No ROS, filesystem probes or process control on the UI thread."""
 
     def __init__(self, controller: PanelController) -> None:
         import tkinter as tk
-        from tkinter import scrolledtext, ttk
+        from tkinter import ttk
 
-        self.tk = tk
-        self.ttk = ttk
+        self.tk, self.ttk = tk, ttk
         self.controller = controller
         self.root = tk.Tk()
-        self.root.title("MPPI 导航与录包控制面板")
-        self.root.geometry("880x760")
-        self.root.minsize(760, 660)
-        self.root.configure(bg=UI_PALETTE["canvas"])
-
+        self.root.title("MPPI 导航控制台")
+        self.root.configure(bg=CANVAS)
+        sw, sh = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
+        self.root.geometry(f"{min(1060, max(800, sw - 48))}x{min(764, max(600, sh - 90))}")
+        self.root.minsize(800, 600)
         self.adopt_legacy_var = tk.BooleanVar(value=False)
-        self.tag_var = tk.StringVar(value="")
-
-        # Strict UI button state machine inputs (reconciled from BOTH busy + live status!)
-        self._busy_state: Dict[str, bool] = {
-            "start_busy": False,
-            "stop_busy": False,
-            "rec_busy": False,
-            "status_busy": False,
-        }
-        self._last_phase: str = "IDLE"
-        self._rec_verified: bool = False
-        self._rec_recoverable: bool = False
-        self._rec_unclaimed: bool = False
-
-        self._build_ui(scrolledtext)
-        self.adopt_legacy_var.trace_add("write", lambda *_: self._reconcile_buttons())
-        self._reconcile_buttons()
+        self.tag_var = tk.StringVar()
+        self._busy_state: Dict[str, bool] = {}
+        self._last_phase = "UNKNOWN"
+        self._run_id = ""
+        self._rec_verified = self._rec_recoverable = self._rec_unclaimed = False
+        self._rec_check_pending = False
+        self._nav_message: Dict[str, Any] = {}
+        self._rec_message: Dict[str, Any] = {}
+        self._status_detail = ""
+        self._diagnostics = "正在获取状态…"
+        self._report_detail = ""
+        self._last_profile = ""
         self._closing = False
         self._poll_job: Optional[str] = None
         self._status_job: Optional[str] = None
+        self._images: Dict[str, Any] = {}
+        self._setup_theme()
+        self._build_ui()
+        self.adopt_legacy_var.trace_add("write", lambda *_: self._reconcile_buttons())
+        self._reconcile_buttons()
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
         self._schedule_queue_poll()
         self.controller.trigger_status_refresh()
         self._status_job = self.root.after(5000, self._schedule_periodic_status)
 
-    def _make_card(self, parent: Any, *, pady: tuple[int, int] = (0, 12)) -> Any:
-        tk = self.tk
-        outer = tk.Frame(
-            parent,
-            bg=UI_PALETTE["card"],
-            highlightthickness=1,
-            highlightbackground=UI_PALETTE["card_border"],
-            highlightcolor=UI_PALETTE["card_border"],
-            bd=0,
-        )
-        outer.pack(fill=tk.X, pady=pady)
-        inner = tk.Frame(outer, bg=UI_PALETTE["card"], padx=16, pady=10)
-        inner.pack(fill=tk.BOTH, expand=True)
-        return outer, inner
+    def _setup_theme(self) -> None:
+        # Keep real ttk buttons (focus, keyboard, pressed/disabled states and full hit areas).
+        # A small stretchable background avoids redrawing controls on every status update.
+        style = self.ttk.Style(self.root)
+        for key in ("mark", "contours", "obstacle", "jump"):
+            try:
+                self._images[key] = self.tk.PhotoImage(file=str(Path(__file__).with_name("art") / (key + ".png")))
+            except self.tk.TclError:
+                # A missing illustration in an older deployment must not block access to Stop.
+                self._images[key] = self.tk.PhotoImage(width=1, height=1)
+        self.root.iconphoto(True, self._images["mark"])
 
-    def _bind_hover(self, btn: Any, normal_bg: str, hover_bg: str) -> None:
-        def _on_enter(_evt: Any) -> None:
-            if str(btn.cget("state")) != "disabled":
-                btn.configure(bg=hover_bg)
+        def surface(fill: str, edge: str) -> Any:
+            key = fill + edge
+            if key not in self._images:
+                image = self.tk.PhotoImage(width=20, height=20)
+                image.put(edge, to=(0, 0, 20, 20))
+                image.put(fill, to=(1, 1, 19, 19))
+                for y, cut in enumerate((5, 3, 2, 1, 1)):
+                    for x in range(cut + 1):
+                        for xx in (x, 19 - x):
+                            for yy in (y, 19 - y):
+                                if x < cut:
+                                    image.transparency_set(xx, yy, True)
+                                else:
+                                    image.put(edge, (xx, yy))
+                self._images[key] = image
+            return self._images[key]
 
-        def _on_leave(_evt: Any) -> None:
-            if str(btn.cget("state")) != "disabled":
-                btn.configure(bg=normal_bg)
-
-        btn.bind("<Enter>", _on_enter)
-        btn.bind("<Leave>", _on_leave)
-
-    def _make_flat_button(
-        self,
-        parent: Any,
-        *,
-        text: str,
-        command: Any,
-        bg: str,
-        hover_bg: str,
-        active_bg: str,
-        fg: str,
-        border_color: str,
-        font: tuple[Any, ...],
-        padx: int = 14,
-        pady: int = 10,
-    ) -> Any:
-        tk = self.tk
-        btn = tk.Button(
-            parent,
-            text=text,
-            font=font,
-            bg=bg,
-            fg=fg,
-            activebackground=active_bg,
-            activeforeground=fg,
-            disabledforeground="#94A3B8",
-            relief=tk.FLAT,
-            bd=0,
-            highlightthickness=1,
-            highlightbackground=border_color,
-            highlightcolor=UI_PALETTE["focus_ring"],
-            takefocus=1,
-            cursor="hand2",
-            padx=padx,
-            pady=pady,
-            command=command,
-        )
-        self._bind_hover(btn, bg, hover_bg)
-        return btn
-
-    def _build_ui(self, scrolledtext: Any) -> None:
-        tk = self.tk
-        P = UI_PALETTE
-        ui_font = "Sans"
-        mono_font = "Ubuntu Mono"
-
-        # 1. Top dark industrial status bar
-        top = tk.Frame(self.root, bg=P["header_bg"], padx=18, pady=11)
-        top.pack(fill=tk.X)
-
-        tk.Label(
-            top,
-            text="MPPI 导航控制面板",
-            font=(ui_font, 12, "bold"),
-            fg=P["header_fg"],
-            bg=P["header_bg"],
-        ).pack(side=tk.LEFT)
-
-        self.phase_badge = tk.Label(
-            top,
-            text="阶段: 检查中",
-            font=(ui_font, 9, "bold"),
-            fg="#334155",
-            bg="#F1F5F9",
-            padx=10,
-            pady=3,
-            highlightthickness=1,
-            highlightbackground="#CBD5E1",
-        )
-        self.phase_badge.pack(side=tk.LEFT, padx=(14, 10))
-
-        self.mode_lbl = tk.Label(
-            top, text="模式: 无", font=(ui_font, 9), fg=P["header_fg"], bg=P["header_bg"]
-        )
-        self.mode_lbl.pack(side=tk.LEFT, padx=(0, 12))
-
-        self.rec_badge = tk.Label(
-            top,
-            text="○ 未录包",
-            font=(ui_font, 9, "bold"),
-            fg="#334155",
-            bg="#E2E8F0",
-            padx=9,
-            pady=2,
-            highlightthickness=1,
-            highlightbackground="#CBD5E1",
-        )
-        self.rec_badge.pack(side=tk.LEFT)
-
-        self.refresh_btn = self._make_flat_button(
-            top,
-            text="刷新状态",
-            command=self.controller.trigger_status_refresh,
-            bg="#1F2937",
-            hover_bg="#374151",
-            active_bg="#4B5563",
-            fg=P["header_fg"],
-            border_color="#374151",
-            font=(ui_font, 9),
-            padx=11,
-            pady=4,
-        )
-        self.refresh_btn.pack(side=tk.RIGHT)
-
-        self.disk_lbl = tk.Label(
-            top, text="磁盘: -- GB", font=(ui_font, 9), fg=P["header_muted"], bg=P["header_bg"]
-        )
-        self.disk_lbl.pack(side=tk.RIGHT, padx=(0, 12))
-
-        # Fixed-height live ROS telemetry strip (never grows vertically to shift the STOP button!)
-        sub_info = tk.Frame(
-            self.root,
-            bg=P["telemetry_bg"],
-            height=32,
-            highlightthickness=1,
-            highlightbackground=P["card_border"],
-        )
-        sub_info.pack(fill=tk.X)
-        sub_info.pack_propagate(False)
-        self.live_detail_lbl = tk.Label(
-            sub_info,
-            text="正在读取 ROS 域与受管状态...",
-            font=(ui_font, 9),
-            fg=P["ink_secondary"],
-            bg=P["telemetry_bg"],
-            anchor="w",
-            padx=18,
-        )
-        self.live_detail_lbl.pack(fill=tk.BOTH, expand=True)
-
-        # Main scrollable-priority vertical stack (log card absorbs height changes; controls never vanish)
-        body = tk.Frame(self.root, bg=P["canvas"], padx=16, pady=12)
-        body.pack(fill=tk.BOTH, expand=True)
-
-        # 2. Card 1: Navigation Stack Launch + Dedicated Fixed STOP Section
-        _, nav_card = self._make_card(body, pady=(0, 12))
-
-        nav_hdr = tk.Frame(nav_card, bg=P["card"])
-        nav_hdr.pack(fill=tk.X, pady=(0, 10))
-        tk.Label(
-            nav_hdr,
-            text="导航栈控制",
-            font=(ui_font, 10, "bold"),
-            fg=P["ink_primary"],
-            bg=P["card"],
-        ).pack(side=tk.LEFT)
-        tk.Label(
-            nav_hdr,
-            text="2D 导航：待冷启动验收（当前禁用）",
-            font=(ui_font, 9),
-            fg=P["ink_muted"],
-            bg=P["card"],
-        ).pack(side=tk.RIGHT)
-
-        # Two equal-width side-by-side 2.5D mode buttons (UNIFIED slate-blue primary style!)
-        launch_row = tk.Frame(nav_card, bg=P["card"])
-        launch_row.pack(fill=tk.X)
-        launch_row.columnconfigure(0, weight=1, uniform="launch")
-        launch_row.columnconfigure(1, weight=1, uniform="launch")
-
-        self.btn_start_ho = self._make_flat_button(
-            launch_row,
-            text="▶  启动 2.5D HeightObstacle\n高程障碍层 · standard 定位",
-            command=lambda: self.controller.trigger_start("height_obstacle"),
-            bg=P["primary_bg"],
-            hover_bg=P["primary_hover"],
-            active_bg=P["primary_active"],
-            fg="#FFFFFF",
-            border_color=P["primary_bg"],
-            font=(ui_font, 10, "bold"),
-            padx=14,
-            pady=11,
-        )
-        self.btn_start_ho.grid(row=0, column=0, sticky="ew", padx=(0, 7))
-
-        self.btn_start_hj = self._make_flat_button(
-            launch_row,
-            text="▶  启动 2.5D HeightJump\n高度跳变代价 · standard 定位",
-            command=lambda: self.controller.trigger_start("height_jump"),
-            bg=P["primary_bg"],
-            hover_bg=P["primary_hover"],
-            active_bg=P["primary_active"],
-            fg="#FFFFFF",
-            border_color=P["primary_bg"],
-            font=(ui_font, 10, "bold"),
-            padx=14,
-            pady=11,
-        )
-        self.btn_start_hj.grid(row=0, column=1, sticky="ew", padx=(7, 0))
-
-        # Dedicated >=22px visual isolation before the SOLE red STOP button (anti-misclick!)
-        tk.Frame(nav_card, bg=P["divider"], height=1).pack(fill=tk.X, pady=(14, 12))
-
-        self.btn_stop_all = self._make_flat_button(
-            nav_card,
-            text="■  一键停止全部导航栈",
-            command=lambda: self.controller.trigger_stop(
-                adopt_legacy=self.adopt_legacy_var.get()
-            ),
-            bg=P["danger_bg"],
-            hover_bg=P["danger_hover"],
-            active_bg=P["danger_active"],
-            fg="#FFFFFF",
-            border_color=P["danger_bg"],
-            font=(ui_font, 11, "bold"),
-            padx=16,
-            pady=13,
-        )
-        self.btn_stop_all.pack(fill=tk.X)
-
-        stop_meta = tk.Frame(nav_card, bg=P["card"])
-        stop_meta.pack(fill=tk.X, pady=(6, 0))
-        tk.Label(
-            stop_meta,
-            text="随时可点 · 最高优先级 · 无二次确认 · 启动中也可立即中止",
-            font=(ui_font, 8),
-            fg=P["ink_muted"],
-            bg=P["card"],
-        ).pack(side=tk.LEFT)
-        tk.Label(
-            stop_meta,
-            text="软件停机，非硬件急停",
-            font=(ui_font, 9, "bold"),
-            fg=P["danger_text"],
-            bg=P["card"],
-        ).pack(side=tk.RIGHT)
-
-        # Persistent fixed-height navigation feedback banner (never shifts STOP or gets wiped by 5s refresh!)
-        nav_banner_box = tk.Frame(nav_card, bg=P["card"], height=28)
-        nav_banner_box.pack(fill=tk.X, pady=(8, 0))
-        nav_banner_box.pack_propagate(False)
-        b_fg, b_bg, b_bd = _banner_style("neutral")
-        self.nav_banner_lbl = tk.Label(
-            nav_banner_box,
-            text="导航状态：待机（点击上方按钮启动 2.5D 导航栈）",
-            font=(ui_font, 8, "bold"),
-            fg=b_fg,
-            bg=b_bg,
-            anchor="w",
-            padx=8,
-            highlightthickness=1,
-            highlightbackground=b_bd,
-        )
-        self.nav_banner_lbl.pack(fill=tk.BOTH, expand=True)
-
-        # 3. Card 2: Recording & 3-Column Automated Bag Verification
-        _, rec_card = self._make_card(body, pady=(0, 12))
-
-        rec_hdr = tk.Frame(rec_card, bg=P["card"])
-        rec_hdr.pack(fill=tk.X, pady=(0, 8))
-        tk.Label(
-            rec_hdr,
-            text="托管录包与三栏体检",
-            font=(ui_font, 10, "bold"),
-            fg=P["ink_primary"],
-            bg=P["card"],
-        ).pack(side=tk.LEFT)
-        self.rec_card_status_lbl = tk.Label(
-            rec_hdr,
-            text="○ 待机",
-            font=(ui_font, 9),
-            fg=P["ink_secondary"],
-            bg=P["card"],
-        )
-        self.rec_card_status_lbl.pack(side=tk.RIGHT)
-
-        rec_row = tk.Frame(rec_card, bg=P["card"])
-        rec_row.pack(fill=tk.X)
-
-        tk.Label(
-            rec_row, text="包标签", font=(ui_font, 9), fg=P["ink_secondary"], bg=P["card"]
-        ).pack(side=tk.LEFT, padx=(0, 6))
-        self.tag_entry = tk.Entry(
-            rec_row,
-            textvariable=self.tag_var,
-            width=18,
-            font=(ui_font, 9),
-            bg="#FFFFFF",
-            fg=P["ink_primary"],
-            relief=tk.FLAT,
-            highlightthickness=1,
-            highlightbackground=P["secondary_border"],
-            highlightcolor=P["focus_ring"],
-        )
-        self.tag_entry.pack(side=tk.LEFT, ipady=6, padx=(0, 12))
-
-        self.btn_rec_start = self._make_flat_button(
-            rec_row,
-            text="● 开始录包",
-            command=lambda: self.controller.trigger_record_start(tag=self.tag_var.get().strip()),
-            bg=P["secondary_bg"],
-            hover_bg=P["secondary_hover"],
-            active_bg=P["secondary_active"],
-            fg=P["ink_primary"],
-            border_color=P["secondary_border"],
-            font=(ui_font, 9, "bold"),
-            padx=14,
-            pady=7,
-        )
-        self.btn_rec_start.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 6))
-
-        self.btn_rec_stop = self._make_flat_button(
-            rec_row,
-            text="■ 停录并验包（当前未录包）",
-            command=lambda: self.controller.trigger_record_stop(
-                adopt_legacy=self.adopt_legacy_var.get()
-            ),
-            bg=P["secondary_bg"],
-            hover_bg=P["secondary_hover"],
-            active_bg=P["secondary_active"],
-            fg=P["ink_primary"],
-            border_color=P["secondary_border"],
-            font=(ui_font, 9, "bold"),
-            padx=14,
-            pady=7,
-        )
-        self.btn_rec_stop.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(6, 0))
-
-        # Persistent fixed-height recording feedback banner (retains preflight failure & missing topics across 5s refreshes!)
-        rec_banner_box = tk.Frame(rec_card, bg=P["card"], height=28)
-        rec_banner_box.pack(fill=tk.X, pady=(8, 0))
-        rec_banner_box.pack_propagate(False)
-        rb_fg, rb_bg, rb_bd = _banner_style("neutral")
-        self.rec_banner_lbl = tk.Label(
-            rec_banner_box,
-            text="录包状态：当前未录包（导航确认 READY 后可开始标准录包）",
-            font=(ui_font, 8, "bold"),
-            fg=rb_fg,
-            bg=rb_bg,
-            anchor="w",
-            padx=8,
-            highlightthickness=1,
-            highlightbackground=rb_bd,
-        )
-        self.rec_banner_lbl.pack(fill=tk.BOTH, expand=True)
-
-        # Three independent verification tiles (always showing column name + verdict)
-        verdict_row = tk.Frame(rec_card, bg=P["card"])
-        verdict_row.pack(fill=tk.X, pady=(8, 0))
-        verdict_row.columnconfigure(0, weight=1, uniform="verdict")
-        verdict_row.columnconfigure(1, weight=1, uniform="verdict")
-        verdict_row.columnconfigure(2, weight=1, uniform="verdict")
-
-        def _make_verdict_tile(col: int, title: str, padx: tuple[int, int]) -> Any:
-            fg, bg, border = _verdict_style("IDLE")
-            lbl = tk.Label(
-                verdict_row,
-                text=f"{title}：待检",
-                font=(ui_font, 9, "bold"),
-                fg=fg,
-                bg=bg,
-                padx=10,
-                pady=6,
-                highlightthickness=1,
-                highlightbackground=border,
+        style.element_create("Panel.surface", "image", surface(PAPER, LINE), border=8, sticky="nsew")
+        style.layout("Panel.TFrame", [("Panel.surface", {"sticky": "nsew"})])
+        style.configure("Panel.TFrame", background=CANVAS)
+        for name, normal, hover, down, fg, border, outer in (
+            ("Launch", TEAL, "#005D56", "#004B47", PAPER, TEAL, PAPER),
+            ("Stop", "#D73543", "#C42535", "#AB1929", PAPER, "#D73543", HEADER),
+            ("Soft", "#E2F4EF", "#CDEEE6", "#B8E8DF", "#006458", "#C5E7DF", PAPER),
+            ("Light", PAPER, "#F2F7F8", "#DFE9EC", INK, "#C7D5DB", PAPER),
+        ):
+            element = name + ".surface"
+            theme = name + ".TButton"
+            style.element_create(
+                element, "image", surface(normal, border),
+                ("disabled", surface("#EFF3F5", "#E3E9EC")),
+                ("pressed", surface(down, down)),
+                ("focus", surface(normal, "#4499FF")),
+                ("active", surface(hover, border)), border=7, sticky="nsew",
             )
-            lbl.grid(row=0, column=col, sticky="ew", padx=padx)
-            return lbl
+            style.layout(theme, [(element, {"sticky": "nsew", "children": [
+                ("Button.label", {"sticky": "nsew"})
+            ]})])
+            style.configure(theme, foreground=fg, background=outer, anchor="center",
+                            font=(FONT, -16 if name == "Stop" else -14, "bold"))
+            style.map(theme, foreground=[("disabled", "#71838D"), ("!disabled", fg)],
+                      background=[("active", outer)])
 
-        self.col_file_lbl = _make_verdict_tile(0, "文件完整性", (0, 5))
-        self.col_data_lbl = _make_verdict_tile(1, "数据可分析性", (5, 5))
-        self.col_anom_lbl = _make_verdict_tile(2, "异常快检", (5, 0))
+    def _label(self, parent: Any, text: str, size: int = 14, color: str = INK,
+               bold: bool = False, **kw: Any) -> Any:
+        return self.tk.Label(parent, text=text, fg=color, bg=kw.pop("bg", parent["bg"]),
+                             font=(FONT, -size, "bold" if bold else "normal"), bd=0,
+                             padx=kw.pop("padx", 0), pady=kw.pop("pady", 0), **kw)
 
-        self.bag_report_path_lbl = tk.Label(
-            rec_card,
-            text="最近验包报告：无",
-            font=(ui_font, 8),
-            fg=P["ink_muted"],
-            bg=P["card"],
-            anchor="w",
-        )
-        self.bag_report_path_lbl.pack(fill=tk.X, pady=(6, 0))
+    def _button(self, parent: Any, text: str, action: Any, style: str = "Light") -> Any:
+        return self.ttk.Button(parent, text=text, command=action, style=style + ".TButton",
+                               width=1, cursor="hand2", takefocus=True)
 
-        # 4. Card 3: Resizable Monospace Log Console (shrinks first when window gets shorter)
-        log_outer = tk.Frame(
-            body,
-            bg=P["card"],
-            highlightthickness=1,
-            highlightbackground=P["card_border"],
-            bd=0,
-        )
-        log_outer.pack(fill=tk.BOTH, expand=True)
-        log_inner = tk.Frame(log_outer, bg=P["card"], padx=14, pady=10)
-        log_inner.pack(fill=tk.BOTH, expand=True)
+    def _link(self, parent: Any, text: str, action: Any, fg: str = TEAL) -> Any:
+        return self.tk.Button(parent, text=text, font=(FONT, -13), command=action, bg=parent["bg"],
+                              fg=fg, activeforeground=fg, activebackground=parent["bg"],
+                              bd=0, relief="flat", cursor="hand2", padx=3, pady=0, takefocus=True,
+                              highlightthickness=1, highlightcolor="#409FE6", highlightbackground=parent["bg"])
 
-        log_bar = tk.Frame(log_inner, bg=P["card"])
-        log_bar.pack(fill=tk.X, pady=(0, 6))
-        tk.Label(
-            log_bar,
-            text="实时进度与运行日志",
-            font=(ui_font, 10, "bold"),
-            fg=P["ink_primary"],
-            bg=P["card"],
-        ).pack(side=tk.LEFT)
-        tk.Label(
-            log_bar,
-            text=f"  ({self.controller.store.logs_dir})",
-            font=(ui_font, 8),
-            fg=P["ink_muted"],
-            bg=P["card"],
-        ).pack(side=tk.LEFT)
-        self.clear_log_btn = self._make_flat_button(
-            log_bar,
-            text="清空显示",
-            command=self._clear_log,
-            bg=P["secondary_bg"],
-            hover_bg=P["secondary_hover"],
-            active_bg=P["secondary_active"],
-            fg=P["ink_secondary"],
-            border_color=P["secondary_border"],
-            font=(ui_font, 8),
-            padx=9,
-            pady=3,
-        )
-        self.clear_log_btn.pack(side=tk.RIGHT)
-
-        self.log_box = scrolledtext.ScrolledText(
-            log_inner,
-            wrap=tk.WORD,
-            font=(mono_font, 9),
-            bg=P["console_bg"],
-            fg=P["console_fg"],
-            insertbackground="#FFFFFF",
-            relief=tk.FLAT,
-            bd=0,
-            padx=10,
-            pady=8,
-            height=4,
-            state=tk.DISABLED,
-        )
-        self.log_box.tag_configure("err", foreground=P["console_err"])
-        self.log_box.tag_configure("warn", foreground=P["console_warn"])
-        self.log_box.tag_configure("stop_hl", foreground=P["console_stop"])
-        self.log_box.pack(fill=tk.BOTH, expand=True)
-
-        # 5. Low-frequency Advanced Footer (intentionally separated from the red STOP button!)
-        adv_bar = tk.Frame(body, bg=P["canvas"])
-        adv_bar.pack(fill=tk.X, pady=(8, 0))
-        tk.Label(
-            adv_bar,
-            text="高级选项：",
-            font=(ui_font, 8, "bold"),
-            fg=P["ink_muted"],
-            bg=P["canvas"],
-        ).pack(side=tk.LEFT)
+    def _build_ui(self) -> None:
+        tk = self.tk
+        self._build_header()
+        self._build_metrics()
+        body = tk.Frame(self.root, bg=CANVAS)
+        body.pack(fill="both", expand=True, padx=18, pady=(14, 5))
+        body.columnconfigure(0, weight=1, uniform="sides")
+        body.columnconfigure(1, weight=1, uniform="sides")
+        body.rowconfigure(0, minsize=320)
+        body.rowconfigure(1, weight=1)
+        body.rowconfigure(2, minsize=34)
+        for index, build in enumerate((self._build_navigation, self._build_recording)):
+            card = self.ttk.Frame(body, style="Panel.TFrame")
+            card.grid(row=0, column=index, sticky="nsew", padx=(0, 7) if not index else (7, 0))
+            card.grid_propagate(False)
+            inner = tk.Frame(card, bg=PAPER)
+            inner.place(x=18, y=12, relwidth=1, width=-36, relheight=1, height=-25)
+            build(inner)
+        self._build_log(body)
+        footer = tk.Frame(body, bg=CANVAS)
+        footer.grid(row=2, columnspan=2, sticky="ew")
+        self.sync_lbl = self._label(footer, "正在读取状态", 12, MUTED)
+        self.sync_lbl.pack(side="right")
         tk.Checkbutton(
-            adv_bar,
-            text="停机/停录时一并接管外部旧脚本手工启动的同名会话或容器 (--adopt-legacy)",
-            variable=self.adopt_legacy_var,
-            font=(ui_font, 8),
-            fg=P["ink_secondary"],
-            bg=P["canvas"],
-            activebackground=P["canvas"],
-            activeforeground=P["ink_primary"],
-            selectcolor="#FFFFFF",
-            cursor="hand2",
-            highlightthickness=1,
-            highlightbackground=P["canvas"],
-            highlightcolor=P["focus_ring"],
-        ).pack(side=tk.LEFT)
+            footer, text="停机或停录时接管旧脚本启动的同名会话及容器",
+            variable=self.adopt_legacy_var, font=(FONT, -12), fg=MUTED, bg=CANVAS,
+            activebackground=CANVAS, activeforeground=INK, selectcolor=PAPER,
+            cursor="hand2", highlightbackground=CANVAS, highlightcolor=TEAL, bd=0,
+        ).pack(side="left")
+
+    def _build_header(self) -> None:
+        tk = self.tk
+        top = tk.Frame(self.root, bg=HEADER, height=106)
+        top.pack(fill="x")
+        # Clip the map decoration to the space between the title and Stop at small widths.
+        terrain = tk.Frame(top, bg=HEADER)
+        terrain.place(x=418, relwidth=1, width=-670, relheight=1)
+        self._label(terrain, "", image=self._images["contours"]).place(relx=.5, x=-72, rely=.5, anchor="center")
+        self._label(top, "", image=self._images["mark"]).place(x=22, rely=.5, anchor="w")
+        self._label(top, "MPPI 导航控制台", 24, PAPER, True).place(x=88, y=20)
+        self.phase_badge = self._label(top, "检查中", 13, MUTED, True, padx=10, pady=2)
+        self.phase_badge.place(x=290, y=26)
+        self.mode_lbl = self._label(top, "正在读取导航状态…", 13, "#BDCFD4", anchor="w")
+        self.mode_lbl.place(x=89, y=61)
+        self.btn_stop_all = self._button(
+            top, "■   一键停止全部导航栈",
+            lambda: self.controller.trigger_stop(adopt_legacy=self.adopt_legacy_var.get()), "Stop",
+        )
+        self.btn_stop_all.place(relx=1, x=-24, y=17, anchor="ne", width=218, height=48)
+        self._label(top, "软件停机不能替代硬件急停", 12, "#D4E1E4").place(
+            relx=1, x=-133, y=70, anchor="n")
+
+    def _build_metrics(self) -> None:
+        tk = self.tk
+        bar = tk.Frame(self.root, bg=PAPER, height=78)
+        bar.pack(fill="x")
+        bar.grid_propagate(False)
+        bar.rowconfigure(0, weight=1)
+        self.metrics = {}
+        for i, (key, title) in enumerate((
+            ("nodes", "Nav2 节点"), ("odom", "定位消息时龄"), ("map", "高程图消息时龄"),
+            ("pub", "速度发布者"), ("disk", "可用磁盘"),
+        )):
+            bar.columnconfigure(i, weight=1, uniform="metric")
+            tile = tk.Frame(bar, bg=PAPER)
+            tile.grid(row=0, column=i, sticky="nsew")
+            if i:
+                tk.Frame(tile, bg=LINE).place(width=1, height=38, anchor="w", rely=.5)
+            self._label(tile, title, 13, MUTED).place(x=22, y=11)
+            self.metrics[key] = self._label(tile, "—", 18, INK, True, anchor="w")
+            self.metrics[key].place(x=22, y=33, relwidth=1, width=-26)
+        tools = tk.Frame(bar, bg=PAPER, width=106)
+        tools.grid(row=0, column=5, sticky="ns")
+        self.refresh_btn = self._button(tools, "↻  刷新", self.controller.trigger_status_refresh)
+        self.refresh_btn.place(width=83, height=34, y=10)
+        self._link(tools, "状态详情", lambda: self._show_detail(self._diagnostics)).place(
+            x=41, y=59, anchor="center")
+        tk.Frame(self.root, bg=LINE, height=1).pack(fill="x")
+
+    def _notice(self, parent: Any) -> Any:
+        # Fixed two-line area. Full messages stay accessible in the non-modal log pane.
+        label = self._label(parent, "", 13, MUTED, anchor="w", justify="left", padx=9, cursor="hand2")
+        label.place(x=0, rely=1, anchor="sw", height=52, relwidth=1)
+        label.bind("<Configure>", lambda e: label.configure(wraplength=max(100, e.width - 18)))
+        label.bind("<Button-1>", lambda _: self._show_detail(label.full_text))
+        return label
+
+    def _build_navigation(self, parent: Any) -> None:
+        self._label(parent, "导航模式", 18, INK, True).place(x=0, y=0)
+        self._label(parent, "2D 暂未开放", 12, MUTED).place(relx=1, y=6, anchor="ne")
+        self.tk.Frame(parent, bg=LINE).place(y=189, height=1, relwidth=1)
+        for index, (key, title, image) in enumerate((
+            ("height_obstacle", "高程障碍层", "obstacle"),
+            ("height_jump", "高度跳变代价", "jump"),
+        )):
+            name = PROFILES[key].label
+            y = 68 + index * 80
+            self._label(parent, "", image=self._images[image]).place(x=0, y=y, anchor="w")
+            self._label(parent, title, 17, INK, True).place(x=98, y=y - 26)
+            self._label(parent, name, 13, MUTED).place(x=98, y=y + 3)
+            btn = self._button(parent, "▶  启动", lambda mode=key: self.controller.trigger_start(mode), "Launch")
+            btn.place(relx=1, y=y, anchor="e", width=94, height=42)
+            if index:
+                self.btn_start_hj = btn
+            else:
+                self.btn_start_ho = btn
+        self._label(parent, "速度桥", 15, INK, True).place(x=0, y=215, anchor="w")
+        self._label(parent, "52 → 42", 13, MUTED).place(x=61, y=215, anchor="w")
+        self.bridge_badge = self._label(parent, "", 13, MUTED, True, padx=8, pady=2)
+        self.bridge_badge.place(x=133, y=215, anchor="w")
+        self.btn_bridge = self._button(parent, "开启桥接", self._toggle_bridge, "Soft")
+        self.btn_bridge.place(relx=1, y=215, anchor="e", width=94, height=36)
+        self.nav_banner_lbl = self._notice(parent)
+
+    def _bridge_ready(self) -> bool:
+        return bool(self._last_phase == "READY" and self._run_id and not self._status_detail
+                    and not self._busy_state.get("start_busy") and not self._busy_state.get("stop_busy"))
+
+    def _toggle_bridge(self) -> None:
+        # An exit event may still be in the Tk queue. Never reinterpret a Close click as Start.
+        if self._bridge_open_action:
+            if self._bridge_ready():
+                self.controller.bridge.start(self._run_id)
+        else:
+            self.controller.bridge.stop()
+        self._reconcile_buttons()
+
+    def _render_bridge(self) -> None:
+        state, _, _ = self.controller.bridge.snapshot()
+        text, tone, action = {
+            "off": ("已关闭", "neutral", "开启桥接"),
+            "starting": ("检查中", "info", "取消"),
+            "arming": ("等待零速", "warn", "取消"),
+            "on": ("● 转发中", "ok", "关闭桥接"),
+            "stopping": ("关闭中", "warn", "请稍候"),
+            "external": ("外部占用", "warn", "外部管理"),
+            "error": ("已中断", "err", "重新开启"),
+        }[state]
+        fg, bg = TONES[tone]
+        self.bridge_badge.configure(text=text, fg=fg, bg=bg)
+        self._bridge_open_action = state in ("off", "error")
+        enable = self._bridge_ready() if self._bridge_open_action else state not in ("external", "stopping")
+        self._enable(self.btn_bridge, enable, action)
+        self.btn_bridge.configure(style="Launch.TButton" if state == "on" else "Soft.TButton")
+
+    def _build_recording(self, parent: Any) -> None:
+        tk = self.tk
+        self._label(parent, "录包与验包", 18, INK, True).place(x=0, y=0)
+        self.rec_badge = self._label(parent, "检查中", 13, MUTED, True, padx=9, pady=2)
+        self.rec_badge.place(relx=1, y=2, anchor="ne")
+        self._label(parent, "包标签", 14, MUTED).place(y=59, anchor="w")
+        outline = tk.Frame(parent, bg=PAPER, highlightthickness=1, highlightbackground="#BCCDD2")
+        outline.place(x=59, y=41, height=36, relwidth=1, width=-59)
+        self.tag_entry = tk.Entry(outline, textvariable=self.tag_var, font=(FONT, -14),
+                                  fg=INK, bg=PAPER, bd=0, relief="flat", highlightthickness=0)
+        self.tag_entry.pack(fill="both", expand=True, padx=8)
+        self.tag_hint = self._label(parent, "选填，例如 stairs_01", 13, "#687E88", cursor="xterm")
+        self.tag_hint.bind("<Button-1>", lambda _: self.tag_entry.focus_set())
+        def toggle_hint(*_: Any) -> None:
+            focused = self.root.focus_get() == self.tag_entry
+            outline.configure(highlightbackground=TEAL if focused else "#BCCDD2")
+            if self.tag_var.get() or focused:
+                self.tag_hint.place_forget()
+            else:
+                self.tag_hint.place(x=68, y=59, anchor="w")
+        self.tag_entry.bind("<FocusIn>", toggle_hint)
+        self.tag_entry.bind("<FocusOut>", toggle_hint)
+        self.tag_var.trace_add("write", toggle_hint)
+        toggle_hint()
+        self.btn_rec_start = self._button(parent, "●  开始录包",
+            lambda: self.controller.trigger_record_start(tag=self.tag_var.get().strip()), "Soft")
+        self.btn_rec_start.place(y=88, height=40, relwidth=.5, width=-5)
+        self.btn_rec_stop = self._button(parent, "停录并验包",
+            lambda: self.controller.trigger_record_stop(adopt_legacy=self.adopt_legacy_var.get()))
+        self.btn_rec_stop.place(relx=.5, x=5, y=88, height=40, relwidth=.5, width=-5)
+
+        self.tiles = []
+        for i, title in enumerate(("文件完整性", "数据可分析性", "异常快检")):
+            tile = tk.Frame(parent, bg=CANVAS)
+            tile.place(relx=i/3, x=i*3, y=142, relwidth=1/3, width=-6, height=66)
+            head = self._label(tile, title, 12, MUTED)
+            head.pack(fill="x", pady=(5, 0))
+            value = self._label(tile, "待检", 16, INK, True)
+            value.pack(fill="x")
+            self.tiles.append((tile, head, value))
+        self.col_file_lbl, self.col_data_lbl, self.col_anom_lbl = [t[2] for t in self.tiles]
+        self.bag_report_path_lbl = self._label(parent, "尚无验包报告", 12, MUTED, anchor="w")
+        self.bag_report_path_lbl.place(y=214, relwidth=1, width=-50)
+        self.report_link = self._link(parent, "详情", lambda: self._show_detail(self._report_detail))
+        self.rec_banner_lbl = self._notice(parent)
+        self._apply_bag_report_none({"label": "待检", "path_text": "尚无验包报告"})
+
+    def _build_log(self, body: Any) -> None:
+        tk = self.tk
+        box = tk.Frame(body, bg=CONSOLE)
+        box.grid(row=1, columnspan=2, sticky="nsew", pady=(14, 0))
+        bar = tk.Frame(box, bg=CONSOLE, padx=16, height=40)
+        bar.pack(fill="x")
+        bar.pack_propagate(False)
+        self._label(bar, ">_", 17, "#65D6C1", True).pack(side="left", padx=(0, 9))
+        self._label(bar, "运行日志", 15, PAPER, True).pack(side="left")
+        for title, action in (("清空显示", self._clear_log), ("复制日志", self._copy_log)):
+            self._link(bar, title, action, "#CDDEE4").pack(side="right", padx=(14, 0))
+        self._label(bar, str(self.controller.store.logs_dir), 12, "#A5BBC3").pack(side="left", padx=15)
+        tk.Frame(bar, bg="#30464F").place(x=-16, rely=1, y=-1, height=1, relwidth=1, width=32)
+        self.log_box = tk.Text(box, font=("Ubuntu Mono", -15), bg=CONSOLE, fg="#DBE7EA", bd=0,
+                               padx=16, pady=6, height=1, width=1, state="disabled", highlightthickness=0,
+                               wrap="char", spacing3=3, selectbackground="#2B6576")
+        style = self.ttk.Style(self.root)
+        style.layout("Panel.Vertical.TScrollbar", [("Vertical.Scrollbar.trough", {
+            "sticky": "ns", "children": [("Vertical.Scrollbar.thumb", {"sticky": "nswe"})]
+        })])
+        style.configure("Panel.Vertical.TScrollbar", width=10, arrowsize=10, borderwidth=0,
+                        relief="flat", troughcolor=CONSOLE, background="#48616A")
+        scroll = self.ttk.Scrollbar(box, orient="vertical", command=self.log_box.yview,
+                                    style="Panel.Vertical.TScrollbar")
+        def scroll_range(first: str, last: str) -> None:
+            if float(first) <= 0 and float(last) >= 1:
+                scroll.pack_forget()
+            elif not scroll.winfo_manager():
+                scroll.pack(side="right", fill="y", before=self.log_box)
+            scroll.set(first, last)
+        self.log_box.configure(yscrollcommand=scroll_range)
+        self.log_box.pack(fill="both", expand=True)
+        # On very short displays reclaim the log toolbar before sacrificing log content.
+        def fit_console(event: Any) -> None:
+            if event.height < 82:
+                bar.pack_forget()
+            elif not bar.winfo_manager():
+                bar.pack(fill="x", before=scroll if scroll.winfo_manager() else self.log_box)
+        box.bind("<Configure>", fit_console)
+        for tag, color in (("time", "#91AAB4"), ("err", "#FFADB3"), ("warn", "#FFD18D"),
+                           ("ok", "#7FE6CB"), ("detail", "#9EDAF5")):
+            self.log_box.tag_configure(tag, foreground=color)
 
     def _append_log(self, text: str) -> None:
-        tk = self.tk
-        # Only auto-scroll if user is already at the bottom (never yank back when reading history!)
-        try:
-            at_bottom = float(self.log_box.yview()[1]) >= 0.98
-        except Exception:
-            at_bottom = True
-
-        tag = None
-        if any(k in text for k in ("[ERROR]", "[WARN/FAULT]", "[EXCEPTION]", "停控未核实", "故障锁存")):
+        log = self.log_box
+        at_bottom = log.yview()[1] >= .98
+        tag = ""
+        if any(k in text for k in ("[ERROR]", "[WARN/FAULT]", "[EXCEPTION]", "停控未核实", "故障锁存", "异常]")):
             tag = "err"
         elif any(k in text for k in ("[ATTENTION]", "预检未通过", "未就绪")):
             tag = "warn"
-        elif any(k in text for k in ("[停机结果-", "[停机分段耗时]", "[后台自动验包完成]")):
-            tag = "stop_hl"
-
-        self.log_box.configure(state=tk.NORMAL)
-        if tag:
-            self.log_box.insert(tk.END, text + "\n", tag)
-        else:
-            self.log_box.insert(tk.END, text + "\n")
+        elif "[OK]" in text:
+            tag = "ok"
+        elif any(k in text for k in ("[停机结果-", "[停机分段耗时]", "[后台自动验包完成]", "[详情]")):
+            tag = "detail"
+        log.configure(state="normal")
+        if text.startswith("[") and text[3:4] == ":" and text[9:10] == "]":
+            log.insert("end", text[:10] + "  ", "time")
+            text = text[10:].lstrip()
+        log.insert("end", text + "\n", (tag,) if tag else ())
+        if int(log.index("end-1c").split(".")[0]) > 2500:
+            log.delete("1.0", "251.0")
         if at_bottom:
-            self.log_box.see(tk.END)
-        self.log_box.configure(state=tk.DISABLED)
+            log.see("end")
+        log.configure(state="disabled")
+
+    def _show_detail(self, text: str) -> None:
+        if text:
+            self._append_log(f"[{_ts_hms()}] [详情] {text}")
+            self.log_box.see("end")
+
+    def _copy_log(self) -> None:
+        self.root.clipboard_clear()
+        self.root.clipboard_append(self.log_box.get("1.0", "end-1c"))
 
     def _clear_log(self) -> None:
-        tk = self.tk
-        self.log_box.configure(state=tk.NORMAL)
-        self.log_box.delete("1.0", tk.END)
-        self.log_box.configure(state=tk.DISABLED)
+        self.log_box.configure(state="normal")
+        self.log_box.delete("1.0", "end")
+        self.log_box.configure(state="disabled")
 
     def _apply_nav_banner(self, payload: Dict[str, Any]) -> None:
-        level = str(payload.get("level") or "neutral")
-        text = str(payload.get("text") or "")
-        if len(text) > 120:
-            text = text[:117] + "..."
-        fg, bg, bd = _banner_style(level)
-        self.nav_banner_lbl.configure(text=text, fg=fg, bg=bg, highlightbackground=bd)
+        self._nav_message = payload
+        self._render_notices()
 
     def _apply_rec_banner(self, payload: Dict[str, Any]) -> None:
-        level = str(payload.get("level") or "neutral")
-        text = str(payload.get("text") or "")
-        if len(text) > 120:
-            text = text[:117] + "..."
-        fg, bg, bd = _banner_style(level)
-        self.rec_banner_lbl.configure(text=text, fg=fg, bg=bg, highlightbackground=bd)
+        self._rec_message = payload
+        self._rec_check_pending = "录包已启动" in str(payload.get("text"))
+        self._reconcile_buttons()
+
+    def _notice_text(self, label: Any, tone: str, text: str) -> None:
+        label.full_text = text
+        if "回撤部分未退出" in text:
+            text = "回撤未完成，仍有受管资源。请立即点击「一键停止全部导航栈」重试。"
+        elif "停控未核实" in text and "0残留" in text:
+            text = "进程已退出，停控未核实。请确认现场后再次点击全停复核。"
+        elif "完成" in text and "文件=" in text:
+            text = "验包已完成，分项结论见上方。点击「详情」查看报告摘要。"
+            if tone == "ok":
+                tone = "neutral"
+        elif len(text) > 44:
+            text = text[:35] + "… 点击展开"
+        fg, bg = TONES.get(tone, TONES["neutral"])
+        label.configure(text=text, fg=fg, bg=bg)
+
+    def _render_notices(self) -> None:
+        nav, rec = self._nav_message, self._rec_message
+        bridge, _, detail = self.controller.bridge.snapshot()
+        if self._busy_state.get("stop_busy") or self._last_phase == "STOPPING":
+            self._notice_text(self.nav_banner_lbl, "warn", "正在停止全部导航栈，等待停控和进程退出核验。")
+        elif nav and nav.get("level") in ("err", "warn"):
+            self._notice_text(self.nav_banner_lbl, nav["level"], nav["text"])
+        elif self._status_detail:
+            self._notice_text(self.nav_banner_lbl, "err", self._status_detail)
+        elif self._busy_state.get("start_busy") or self._last_phase == "STARTING":
+            self._notice_text(self.nav_banner_lbl, "info", "正在启动并检查节点及话题，详细进度见下方日志。")
+        elif self._last_phase == "READY":
+            tone, message = {
+                "off": ("ok", "本机导航已就绪。需要向底盘发送 /cmd_vel 时开启速度桥。"),
+                "starting": ("info", "检查本机导航和 TITA 热点，准备直接开启 52 → 42 转发。"),
+                "arming": ("info", "正在等待 52 域连续零速，通过后直接向 42 域发布 /cmd_vel。"),
+                "on": ("ok", f"正在直接向 42 域发布 /cmd_vel（{detail or '底盘随时可读取'}）。"),
+                "external": ("warn", "其他面板或终端正在管理速度桥，请在原窗口查看。"),
+                "stopping": ("info", "正在关闭速度桥，本机导航保持运行。"),
+                "error": ("err", f"速度桥未转发，{detail}"),
+            }[bridge]
+            self._notice_text(self.nav_banner_lbl, tone, message)
+        elif self._last_phase == "FAULT":
+            self._notice_text(self.nav_banner_lbl, "err", "故障已锁存，请确认现场后点击全停复核。")
+        elif self._last_phase == "IDLE":
+            self._notice_text(self.nav_banner_lbl, "neutral", "导航在本机 52 域运行。速度桥需在就绪后单独开启。")
+        else:
+            self._notice_text(self.nav_banner_lbl, "neutral", "请查看当前导航状态及运行日志。")
+        if self._busy_state.get("rec_busy"):
+            self._notice_text(self.rec_banner_lbl, "info", "正在处理录包请求，详细进度见下方日志。")
+        elif self._rec_check_pending:
+            self._notice_text(self.rec_banner_lbl, "info", "已发出录包请求，正在核对录包进程。")
+        elif self._rec_recoverable:
+            self._notice_text(self.rec_banner_lbl, "warn", "录包进程已退出，请点击「收尾并验包」检查已有数据。")
+        elif self._rec_unclaimed:
+            self._notice_text(self.rec_banner_lbl, "warn", "检测到外部录包。如需接管，请勾选窗口底部的接管选项。")
+        elif rec and rec.get("level") in ("err", "warn"):
+            self._notice_text(self.rec_banner_lbl, rec["level"], rec["text"])
+        elif self._rec_verified:
+            self._notice_text(self.rec_banner_lbl, "ok", "正在录包。停录会自动验包，导航继续运行。")
+        elif rec and "录包已启动" not in str(rec.get("text")):
+            self._notice_text(self.rec_banner_lbl, rec["level"], rec["text"])
+        elif self._last_phase == "READY" and self._status_detail:
+            self._notice_text(self.rec_banner_lbl, "warn", "当前状态需核实，开始录包时将重新检查必录话题。")
+        elif self._last_phase == "READY":
+            self._notice_text(self.rec_banner_lbl, "neutral", "可以开始录包。停录后自动检查文件、数据和异常。")
+        else:
+            self._notice_text(self.rec_banner_lbl, "neutral", "导航就绪后可开始录包。停录后自动验包。")
 
     def _apply_status(self, data: Dict[str, Any]) -> None:
-        st = data.get("persisted_state") or {}
-        live = data.get("live") or {}
-        ros = data.get("ros") or {}
-        phase = str(st.get("phase") or "IDLE")
-        self._last_phase = phase
-        fg, bg, border = _phase_style(phase)
-        self.phase_badge.configure(
-            text=f"阶段: {phase}", fg=fg, bg=bg, highlightbackground=border
-        )
-        self.mode_lbl.configure(text=f"模式: {st.get('profile') or '无'}")
-        self.disk_lbl.configure(text=f"磁盘余量: {live.get('disk_free_gb', '--')} GB")
-
-        rec_verified = bool(live.get("recorder_instance_verified"))
-        rec_recoverable = bool(live.get("recorder_recoverable"))
-        rec_unclaimed = bool(live.get("recorder_unclaimed"))
-        # Backward-compat fallback when mocked status dict only supplies recorder_tmux_running
-        if (
-            "recorder_instance_verified" not in live
-            and "recorder_recoverable" not in live
-            and bool(live.get("recorder_tmux_running"))
-        ):
-            rec_verified = True
-        self._rec_verified = rec_verified
-        self._rec_recoverable = rec_recoverable
-        self._rec_unclaimed = rec_unclaimed
-
-        # Recording indicator uses neutral charcoal badge (never a second bright red competing with STOP!)
-        if rec_verified:
-            self.rec_badge.configure(
-                text="● 录包中", fg="#F8FAFC", bg="#334155", highlightbackground="#64748B"
-            )
-            self.rec_card_status_lbl.configure(text="● 正在录包（实例已核验）", fg="#0F172A")
-        elif rec_recoverable:
-            self.rec_badge.configure(
-                text="▲ 待收尾验包", fg="#92400E", bg="#FFFBEB", highlightbackground="#FDE68A"
-            )
-            self.rec_card_status_lbl.configure(
-                text="▲ 录包进程已退出（可点击「收尾并验包」）", fg="#92400E"
-            )
-        elif rec_unclaimed:
-            self.rec_badge.configure(
-                text="▲ 外部录包", fg="#92400E", bg="#FFFBEB", highlightbackground="#FDE68A"
-            )
-            self.rec_card_status_lbl.configure(
-                text="▲ 检测到外部未认领录包（需勾选 --adopt-legacy 才可接管）", fg="#92400E"
-            )
-        else:
-            self.rec_badge.configure(
-                text="○ 当前未录包", fg="#334155", bg="#E2E8F0", highlightbackground="#CBD5E1"
-            )
-            self.rec_card_status_lbl.configure(text="○ 当前未录包", fg=UI_PALETTE["ink_secondary"])
-
-        parts = [f"ROS_DOMAIN_ID={ros.get('ros_domain_id', '?')} ({ros.get('rmw_implementation', '?')})"]
-        pubs = ros.get("cmd_vel_publishers") or []
-        if not ros.get("probe_ok"):
-            parts.append(f"ROS探针异常: {ros.get('error')}")
-        elif not pubs:
-            parts.append("/cmd_vel: 无发布者")
-        else:
-            pub_str = ", ".join(p["node"] for p in pubs)
-            parts.append(f"/cmd_vel({len(pubs)}): {pub_str}")
-
+        st, live, ros = (data.get(k) or {} for k in ("persisted_state", "live", "ros"))
+        self._last_phase = str(st.get("phase") or "UNKNOWN")
+        self._last_profile = str(st.get("profile") or "")
+        self._run_id = str(st.get("run_id") or "")
+        mode = PROFILES.get(self._last_profile)
+        domain = ros.get("ros_domain_id") or st.get("ros_domain_id") or "—"
+        if ros.get("ros_localhost_only") == "1":
+            domain = f"{domain}（仅本机）"
+        rmw = str(ros.get("rmw_implementation") or "—").replace("rmw_cyclonedds_cpp", "Cyclone DDS").replace("rmw_fastrtps_cpp", "Fast DDS")
+        self.mode_lbl.configure(text=f"{mode.label if mode else '未选择模式'}    /    ROS 域 {domain}    /    {rmw}")
+        self._rec_verified = bool(live.get("recorder_instance_verified"))
+        if self._rec_check_pending and not self._rec_verified:
+            self._rec_message = {"level": "warn", "text": "录包进程未核实，请检查录包状态与日志。"}
+        self._rec_check_pending = False
+        self._rec_recoverable = bool(live.get("recorder_recoverable"))
+        self._rec_unclaimed = bool(live.get("recorder_unclaimed"))
+        ok = bool(ros.get("probe_ok"))
         lc = ros.get("lifecycle_states") or {}
-        if lc:
-            active_cnt = sum(1 for v in lc.values() if v == "active")
-            parts.append(f"Nav2节点: {active_cnt}/{len(lc)} active")
-        if st.get("fault_reason"):
-            parts.append(f"故障锁存: {st['fault_reason']}")
-        unclaimed = live.get("unclaimed_resources") or []
-        if unclaimed:
-            parts.append(f"外部未认领资源: {', '.join(unclaimed)}")
+        pubs = ros.get("cmd_vel_publishers") or []
+        names = [str(p.get("node") or "?") for p in pubs]
+        active = sum(lc.get(node) == "active" for node in CORE_LIFECYCLE_NODES)
+        total = len(CORE_LIFECYCLE_NODES)
+        self.metrics["nodes"].configure(text=f"{active} / {total} 激活" if ok and lc else "—",
+                                       fg=TEAL if ok and lc and active == total else INK)
+        self.metrics["pub"].configure(text=f"{len(pubs)} 个" if ok else "—",
+                                      fg=TONES["err"][0] if len(pubs) > 1 else INK)
+        self.metrics["disk"].configure(text=f"{live.get('disk_free_gb', '—')} GB")
+        for key, topic in (("odom", "/aft_mapped_to_init"), ("map", "/elevation_mapping_node/elevation_map")):
+            sample = (ros.get("topic_freshness") or {}).get(topic, {})
+            if not ok or not sample:
+                value, color = "—", MUTED
+            elif sample.get("fresh"):
+                age = sample.get("age_s")
+                value, color = (f"{age*1000:.0f} ms" if isinstance(age, (int, float)) else "新鲜"), TEAL
+            else:
+                value = {"no_messages": "无数据", "future_header_stamp": "时间异常",
+                         "receipt_only_no_header": "无时间戳"}.get(sample.get("basis"), "已过期" if sample.get("messages") else "无数据")
+                color = MUTED if self._last_phase == "IDLE" else TONES["warn"][0]
+            self.metrics[key].configure(text=value, fg=color)
 
-        summary = "  |  ".join(parts)
-        if len(summary) > 120:
-            summary = summary[:117] + "..."
-        self.live_detail_lbl.configure(text=summary)
+        problems = []
+        if st.get("fault_reason"):
+            problems.append("故障锁存：" + str(st["fault_reason"]))
+        if not ok:
+            problems.append("ROS 探针异常：" + str(ros.get("error") or "未取得状态"))
+        if len(names) > 1 or (names and names[0] != EXPECTED_CMD_VEL_PUBLISHER):
+            problems.append("速度发布者需核对：" + ", ".join(names))
+        if self._last_phase == "READY" and ok:
+            if not names:
+                problems.append("未检测到速度发布者")
+            if active != total:
+                problems.append("Nav2 节点未全部激活")
+            for topic, sample in (ros.get("topic_freshness") or {}).items():
+                if not sample.get("fresh"):
+                    problems.append("请检查话题 " + topic)
+        if live.get("unclaimed_resources"):
+            problems.append("外部未认领资源：" + ", ".join(live["unclaimed_resources"]))
+        self._status_detail = "；".join(problems)
+        details = [
+            self._status_detail, self.mode_lbl["text"],
+            "Nav2  " + (", ".join(f"{k}={v}" for k, v in lc.items()) or "无节点数据"),
+            "/cmd_vel  " + (", ".join(names) or ("无发布者" if ok else "未知")),
+        ]
+        for topic, sample in (ros.get("topic_freshness") or {}).items():
+            details.append(f"{topic}  消息数 {sample.get('messages', '—')}    "
+                           f"时龄 {sample.get('age_s')} s    {sample.get('basis', '—')}")
+        self._diagnostics = "\n".join(d for d in details if d)
+        self.sync_lbl.configure(text=f"状态更新于  {_ts_hms()}")
         self._reconcile_buttons()
+
+    def _verdict(self, tile: Any, title: str, tone: str) -> None:
+        frame, head, value = tile
+        fg, bg = TONES[tone]
+        frame.configure(bg=bg)
+        head.configure(bg=bg, fg=fg)
+        value.configure(text=title, fg=fg, bg=bg)
+
+    def _report_path(self, title: str, detail: str = "") -> None:
+        self._report_detail = detail
+        self.bag_report_path_lbl.configure(text=title)
+        if detail:
+            self.report_link.place(relx=1, y=211, anchor="ne")
+        else:
+            self.report_link.place_forget()
 
     def _apply_bag_report_none(self, info: Dict[str, Any]) -> None:
         label = str(info.get("label") or "未生成")
-        fg, bg, border = _verdict_style("IDLE")
-        self.col_file_lbl.configure(text=f"文件完整性：{label}", fg=fg, bg=bg, highlightbackground=border)
-        self.col_data_lbl.configure(text=f"数据可分析性：{label}", fg=fg, bg=bg, highlightbackground=border)
-        self.col_anom_lbl.configure(text=f"异常快检：{label}", fg=fg, bg=bg, highlightbackground=border)
-        path_text = str(info.get("path_text") or "最近验包报告：未生成")
-        self.bag_report_path_lbl.configure(text=path_text)
+        for tile in self.tiles:
+            self._verdict(tile, "待停录" if "录包中" in label else label, "neutral")
+        path = str(info.get("path_text") or "未生成验包报告")
+        self._report_path("录制目录  " + Path(path).name if "/" in path else path, path if "/" in path else "")
 
     def _apply_bag_report_pending(self, info: Dict[str, Any], *, timed_out: bool = False) -> None:
-        tag = "后台验包中(请查落盘)" if timed_out else "收尾/验包中..."
-        fg, bg, border = _verdict_style("WARN" if timed_out else "INDETERMINATE")
-        self.col_file_lbl.configure(text=f"文件完整性：{tag}", fg=fg, bg=bg, highlightbackground=border)
-        self.col_data_lbl.configure(text=f"数据可分析性：{tag}", fg=fg, bg=bg, highlightbackground=border)
-        self.col_anom_lbl.configure(text=f"异常快检：{tag}", fg=fg, bg=bg, highlightbackground=border)
-        rpath = info.get("report_path") or info.get("bag_dir") or "未知"
-        self.bag_report_path_lbl.configure(text=f"验包报告路径：{rpath}")
+        for tile in self.tiles:
+            self._verdict(tile, "待核实" if timed_out else "验包中", "warn" if timed_out else "info")
+        self._report_path("后台验包超时，请查看报告文件" if timed_out else "正在落盘并检查录包…",
+                          str(info.get("report_path") or info.get("bag_dir") or ""))
 
     def _apply_bag_report(self, report: BagVerificationReport) -> None:
-        f_fg, f_bg, f_bd = _verdict_style(report.file_integrity.verdict)
-        d_fg, d_bg, d_bd = _verdict_style(report.data_analyzability.verdict)
-        a_fg, a_bg, a_bd = _verdict_style(report.anomaly_scan.verdict)
-        self.col_file_lbl.configure(
-            text=f"文件完整性：{report.file_integrity.verdict}",
-            fg=f_fg,
-            bg=f_bg,
-            highlightbackground=f_bd,
-        )
-        self.col_data_lbl.configure(
-            text=f"数据可分析性：{report.data_analyzability.verdict}",
-            fg=d_fg,
-            bg=d_bg,
-            highlightbackground=d_bd,
-        )
-        self.col_anom_lbl.configure(
-            text=f"异常快检：{report.anomaly_scan.verdict}",
-            fg=a_fg,
-            bg=a_bg,
-            highlightbackground=a_bd,
-        )
-        self.bag_report_path_lbl.configure(
-            text=f"最近验包报告：{Path(report.bag_dir) / 'bag_check_report.json'}"
-        )
+        path = Path(report.bag_dir)
+        details = [str(path / "bag_check_report.json")]
+        for tile, column in zip(self.tiles, (report.file_integrity, report.data_analyzability, report.anomaly_scan)):
+            self._verdict(tile, *VERDICTS.get(column.verdict, ("未知", "warn")))
+            details.append(f"{tile[1]['text']}  {column.verdict}  {column.summary}")
+        self._report_path("最近验包  " + path.name, "\n".join(details))
+
+    @staticmethod
+    def _enable(btn: Any, enabled: bool, text: str) -> None:
+        btn.configure(state="normal" if enabled else "disabled",
+                      cursor="hand2" if enabled else "arrow", text=text)
 
     def _reconcile_buttons(self) -> None:
-        tk = self.tk
-        P = UI_PALETTE
-        start_busy = bool(self._busy_state.get("start_busy"))
-        rec_busy = bool(self._busy_state.get("rec_busy"))
-
-        for btn in (self.btn_start_ho, self.btn_start_hj):
-            if start_busy:
-                btn.configure(state=tk.DISABLED, bg=P["primary_disabled_bg"], cursor="arrow")
-            else:
-                btn.configure(state=tk.NORMAL, bg=P["primary_bg"], cursor="hand2")
-
-        # Standard recording start is enabled ONLY when stack is confirmed READY and no recording is active/recoverable!
-        can_rec_start = (
-            not rec_busy
-            and not start_busy
-            and self._last_phase == "READY"
-            and not self._rec_verified
-            and not self._rec_recoverable
-        )
-        if can_rec_start:
-            self.btn_rec_start.configure(
-                state=tk.NORMAL, text="● 开始录包", bg=P["secondary_bg"], cursor="hand2"
-            )
-        else:
-            why = (
-                "● 录包中"
-                if self._rec_verified
-                else ("● 请先收尾旧包" if self._rec_recoverable else "● 开始录包（需先 READY）")
-            )
-            self.btn_rec_start.configure(
-                state=tk.DISABLED, text=why, bg="#F8FAFC", cursor="arrow"
-            )
-
-        # Recording stop/finalize: NEVER hide recoverable crashed bags behind a grey button!
-        adopt = bool(self.adopt_legacy_var.get())
-        if rec_busy:
-            self.btn_rec_stop.configure(
-                state=tk.DISABLED, text="■ 正在停录/验包...", bg="#F8FAFC", cursor="arrow"
-            )
+        starting = self._busy_state.get("start_busy")
+        stopping = self._busy_state.get("stop_busy")
+        recording_busy = self._busy_state.get("rec_busy")
+        phase = "STOPPING" if stopping else "STARTING" if starting else self._last_phase
+        label, tone = PHASES.get(phase, ("检查中", "neutral"))
+        if self._status_detail and phase == "READY":
+            label, tone = "待核实", "warn"
+        fg, bg = TONES[tone]
+        self.phase_badge.configure(text=f"●  {label}", fg=fg, bg=bg)
+        for key, btn in (("height_obstacle", self.btn_start_ho), ("height_jump", self.btn_start_hj)):
+            active = phase == "READY" and key == self._last_profile
+            self._enable(btn, phase == "IDLE", "运行中" if active else "▶  启动")
+        self._render_bridge()
+        if self._rec_check_pending:
+            rec, tone = "核实中", "info"
         elif self._rec_verified:
-            self.btn_rec_stop.configure(
-                state=tk.NORMAL, text="■ 停录并验包", bg=P["secondary_bg"], cursor="hand2"
-            )
+            rec, tone = "●  录包中", "ok"
         elif self._rec_recoverable:
-            self.btn_rec_stop.configure(
-                state=tk.NORMAL, text="■ 收尾并验包", bg=P["secondary_bg"], cursor="hand2"
-            )
-        elif adopt and self._rec_unclaimed:
-            self.btn_rec_stop.configure(
-                state=tk.NORMAL, text="■ 接管停录并验包", bg=P["secondary_bg"], cursor="hand2"
-            )
+            rec, tone = "待收尾", "warn"
+        elif self._rec_unclaimed:
+            rec, tone = "外部录包", "warn"
         else:
-            self.btn_rec_stop.configure(
-                state=tk.DISABLED, text="■ 停录并验包（当前未录包）", bg="#F8FAFC", cursor="arrow"
-            )
-
-        # Priority STOP button is NEVER disabled!
-        self.btn_stop_all.configure(state=tk.NORMAL, bg=P["danger_bg"], cursor="hand2")
+            rec, tone = ("检查中" if phase == "UNKNOWN" else "未录包"), "neutral"
+        fg, bg = TONES[tone]
+        self.rec_badge.configure(text=rec, fg=fg, bg=bg)
+        adopt = self.adopt_legacy_var.get() and self._rec_unclaimed
+        can_start = (phase == "READY" and not recording_busy and not self._rec_check_pending and not self._rec_verified
+                     and not self._rec_recoverable and not self._rec_unclaimed)
+        self._enable(self.btn_rec_start, can_start, "●  开始录包")
+        can_stop = not recording_busy and (self._rec_verified or self._rec_recoverable or adopt)
+        action = "收尾并验包" if self._rec_recoverable else "接管停录并验包" if adopt else "停录并验包"
+        self._enable(self.btn_rec_stop, can_stop, "处理中…" if recording_busy else action)
+        self._enable(self.refresh_btn, not self._busy_state.get("status_busy"),
+                     "刷新中…" if self._busy_state.get("status_busy") else "↻  刷新")
+        # Stop is independent of navigation, probe and recorder busy states. Never disable it.
+        self._render_notices()
 
     def _apply_busy(self, busy: Dict[str, bool]) -> None:
+        # Once a transition completes, don't re-enable actions from the pre-transition snapshot.
+        for key in ("stop_busy", "start_busy"):
+            if self._busy_state.get(key) and not busy.get(key):
+                self._last_phase = "UNKNOWN"
         self._busy_state = dict(busy)
         self._reconcile_buttons()
 
     def _on_close(self) -> None:
         self._closing = True
+        self.controller.bridge.stop()
         for job in (self._poll_job, self._status_job):
             if job is not None:
                 try:
@@ -1472,10 +1296,16 @@ class NavControlPanelApp:
         if self._closing:
             return
         try:
-            while True:
+            for _ in range(48):  # Yield to UI input during a burst of logs.
                 kind, payload = self.controller.events.get_nowait()
                 if kind == "log":
                     self._append_log(str(payload))
+                    if "[状态刷新异常]" in str(payload):
+                        self._status_detail = "状态刷新失败，请重新刷新。"
+                        self._diagnostics = str(payload)
+                        self._reconcile_buttons()
+                elif kind == "bridge":
+                    self._reconcile_buttons()
                 elif kind == "nav_banner":
                     self._apply_nav_banner(payload)
                 elif kind == "rec_banner":
@@ -1505,7 +1335,7 @@ class NavControlPanelApp:
             self._status_job = self.root.after(5000, self._schedule_periodic_status)
 
     def run(self) -> int:
-        self._append_log("控制面板已就绪。点启动仅打开原有功能窗口；随时可点红色按钮一键安全全停。")
+        self._append_log(f"[{_ts_hms()}] 控制台已打开，正在读取导航和录包状态。")
         self.root.mainloop()
         return 0
 

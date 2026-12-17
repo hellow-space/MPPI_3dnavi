@@ -46,7 +46,9 @@ def _print_status_human(data: dict) -> None:
     if st.get("fault_reason"):
         print(f"故障锁存: {st['fault_reason']}")
     print(
-        f"ROS 域: ROS_DOMAIN_ID={ros['ros_domain_id']}  |  RMW={ros['rmw_implementation']}  |  剩余磁盘: {live['disk_free_gb']:.2f} GB"
+        f"ROS 域: ROS_DOMAIN_ID={ros['ros_domain_id']}"
+        + ("（仅本机）" if ros.get("ros_localhost_only") == "1" else "")
+        + f"  |  RMW={ros['rmw_implementation']}  |  剩余磁盘: {live['disk_free_gb']:.2f} GB"
     )
     print("----------------------------------------------------------------------")
     if live.get("tmux_probe_state") == "error":

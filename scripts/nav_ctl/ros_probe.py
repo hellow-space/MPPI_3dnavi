@@ -13,6 +13,7 @@ import time
 from typing import Any, Dict, List, Optional, Sequence
 
 from .models import CORE_LIFECYCLE_NODES, EXPECTED_CMD_VEL_PUBLISHER, StopSafetyOutcome
+from .ros_network import NAVIGATION_NETWORK, RosNetwork
 
 
 @dataclass
@@ -101,26 +102,27 @@ class RosProbe:
         rmw_implementation: Optional[str] = None,
     ) -> None:
         self.project_root = project_root
-        self.ros_domain_id = ros_domain_id or os.environ.get("ROS_DOMAIN_ID", "42")
-        self.rmw_implementation = rmw_implementation or os.environ.get(
-            "RMW_IMPLEMENTATION", "rmw_cyclonedds_cpp"
-        )
+        self.network = NAVIGATION_NETWORK
+        if ros_domain_id is not None or rmw_implementation is not None:
+            # Standalone probes can explicitly target an isolated test fixture.
+            self.network = RosNetwork(
+                ros_domain_id or NAVIGATION_NETWORK.domain_id,
+                rmw_implementation or NAVIGATION_NETWORK.rmw,
+                NAVIGATION_NETWORK.localhost_only if ros_domain_id in (None, NAVIGATION_NETWORK.domain_id) else None,
+            )
 
-    def _build_ros_env(self) -> Dict[str, str]:
-        env = os.environ.copy()
-        env["ROS_DOMAIN_ID"] = str(self.ros_domain_id)
-        env["RMW_IMPLEMENTATION"] = str(self.rmw_implementation)
-        return env
-
-    def _run_helper(self, payload: Dict[str, Any], timeout_s: float) -> Dict[str, Any]:
+    def _run_helper(
+        self, payload: Dict[str, Any], timeout_s: float, network: RosNetwork
+    ) -> Dict[str, Any]:
         install_setup = self.project_root / "install" / "setup.bash"
         setup_cmd = "source /opt/ros/humble/setup.bash"
         if install_setup.is_file():
             setup_cmd += f" && source {json.dumps(str(install_setup))}"
         py_cmd = (
-            f"{setup_cmd} && exec {json.dumps(sys.executable)} -m nav_ctl.ros_probe --worker"
+            f"{setup_cmd} && {network.shell_setup()} && "
+            f"exec {json.dumps(sys.executable)} -m nav_ctl.ros_probe --worker"
         )
-        env = self._build_ros_env()
+        env = network.child_env()
         scripts_dir = str(self.project_root / "scripts")
         existing_pp = env.get("PYTHONPATH", "")
         env["PYTHONPATH"] = f"{scripts_dir}:{existing_pp}" if existing_pp else scripts_dir
@@ -158,7 +160,9 @@ class RosProbe:
         sample_window_s: float = 1.2,
         default_max_fresh_age_s: float = 1.0,
         check_lifecycle: bool = True,
+        network: Optional[RosNetwork] = None,
     ) -> RosGraphSnapshot:
+        network = network or self.network
         raw = self._run_helper(
             {
                 "op": "snapshot",
@@ -169,12 +173,13 @@ class RosProbe:
                 "check_lifecycle": check_lifecycle,
             },
             timeout_s=max(6.0, sample_window_s + 5.0),
+            network=network,
         )
         if not raw.get("ok"):
             return RosGraphSnapshot(
                 probe_ok=False,
-                ros_domain_id=self.ros_domain_id,
-                rmw_implementation=self.rmw_implementation,
+                ros_domain_id=network.domain_id,
+                rmw_implementation=network.rmw,
                 error=raw.get("error", "unknown probe error"),
             )
 
@@ -184,8 +189,8 @@ class RosProbe:
         }
         return RosGraphSnapshot(
             probe_ok=True,
-            ros_domain_id=self.ros_domain_id,
-            rmw_implementation=self.rmw_implementation,
+            ros_domain_id=network.domain_id,
+            rmw_implementation=network.rmw,
             lifecycle_states=raw.get("lifecycle_states", {}),
             cmd_vel_publishers=pubs,
             discovered_topics=raw.get("discovered_topics", []),
@@ -201,6 +206,7 @@ class RosProbe:
         zero_hold_s: float = 0.5,
         max_frame_gap_s: float = 0.25,
         observe_timeout_s: float = 3.0,
+        network: Optional[RosNetwork] = None,
     ) -> StopSafetyOutcome:
         """Cancel goals, deactivate bt_navigator/controller_server to block new RViz goals, and verify continuous zero /cmd_vel."""
         raw = self._run_helper(
@@ -214,6 +220,7 @@ class RosProbe:
                 "observe_timeout_s": observe_timeout_s,
             },
             timeout_s=cancel_timeout_s + observe_timeout_s + 5.0,
+            network=network or self.network,
         )
         if not raw.get("ok"):
             return StopSafetyOutcome(

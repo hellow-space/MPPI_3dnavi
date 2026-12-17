@@ -25,6 +25,8 @@ from .models import (
     RuntimeState,
     StopSafetyOutcome,
 )
+from . import ros_network
+from .ros_network import RosNetwork
 from .ros_probe import RosGraphSnapshot, RosProbe
 from .state_lock import LockBusyError, StateStore, utc_now_iso
 from .system_adapters import (
@@ -124,13 +126,8 @@ class StackManager:
         self.runner = runner or CommandRunner()
         self.tmux = TmuxAdapter(self.runner)
         self.docker = DockerAdapter(self.runner)
-        self.ros_domain_id = os.environ.get("ROS_DOMAIN_ID", "42")
-        self.rmw_implementation = os.environ.get("RMW_IMPLEMENTATION", "rmw_cyclonedds_cpp")
-        self.ros_probe = ros_probe or RosProbe(
-            self.project_root,
-            ros_domain_id=self.ros_domain_id,
-            rmw_implementation=self.rmw_implementation,
-        )
+        self.network = ros_network.NAVIGATION_NETWORK
+        self.ros_probe = ros_probe or RosProbe(self.project_root)
         self.recorder_mgr = recorder_mgr or BagRecorderManager(
             self.project_root, self.store, runner=self.runner, ros_probe=self.ros_probe
         )
@@ -227,7 +224,10 @@ class StackManager:
                     )
 
         # Strict tri-state conflict & probe check BEFORE taking transition lock
-        conflict_code, live_conflicts = self._detect_live_conflicts()
+        network = self.network
+        if network.localhost_only == "1":
+            _emit(f"本机隔离模式，ROS 域 {network.domain_id}，导航只在本机发布 /cmd_vel，速度桥需单独开启。")
+        conflict_code, live_conflicts = self._detect_live_conflicts(network)
         if live_conflicts:
             return StackActionResult(
                 False,
@@ -296,8 +296,9 @@ class StackManager:
                 git_sha=git_sha,
                 git_dirty=git_dirty,
                 params_file=spec.params_file,
-                ros_domain_id=self.ros_domain_id,
-                rmw_implementation=self.rmw_implementation,
+                ros_domain_id=network.domain_id,
+                rmw_implementation=network.rmw,
+                ros_localhost_only=network.localhost_only,
                 started_at=utc_now_iso(),
                 owned=OwnedResources(),
             )
@@ -315,9 +316,6 @@ class StackManager:
                 or cur_st.phase in ("STOPPING", "IDLE")
             )
 
-        self.tmux.set_global_env("ROS_DOMAIN_ID", self.ros_domain_id)
-        self.tmux.set_global_env("RMW_IMPLEMENTATION", self.rmw_implementation)
-
         if should_abort():
             return self._abort_interrupted_start("启动前收到停止请求", my_run_id)
 
@@ -332,7 +330,7 @@ class StackManager:
             ):
                 return self._abort_interrupted_start("认领 timing 资源前已被停止打断", my_run_id)
 
-            timing_env = os.environ.copy()
+            timing_env = network.child_env()
             timing_env["MPPI_NAV_CTL_INTERNAL_BACKEND"] = "1"
             timing_env["MPPI_NAV_CTL_NO_REPLACE"] = "1"
             timing_env["MPPI_NAV_CTL_RUN_ID"] = my_run_id
@@ -383,7 +381,7 @@ class StackManager:
 
             try:
                 livo_ok, livo_tok, livo_err = self._start_managed_livo_session(
-                    my_run_id, should_abort=should_abort, progress_cb=_emit
+                    my_run_id, network=network, should_abort=should_abort, progress_cb=_emit
                 )
                 still_mine, handed_off, can_self_clean = self._finish_stage(
                     my_run_id,
@@ -449,8 +447,7 @@ class StackManager:
                             "cd /root/elevation_map && "
                             "source /opt/ros/humble/setup.bash && "
                             "source install/setup.bash && "
-                            f"export ROS_DOMAIN_ID={shlex.quote(self.ros_domain_id)} && "
-                            f"export RMW_IMPLEMENTATION={shlex.quote(self.rmw_implementation)} && "
+                            f"{network.shell_setup()} && "
                             "exec ros2 launch elevation_mapping_cupy raw_elevation.launch.py"
                         )
                     )
@@ -483,11 +480,9 @@ class StackManager:
             if not self._begin_stage(my_run_id, stage="nav", nav_tmux_session=nav_session):
                 return self._abort_interrupted_start("认领 Nav2 会话前已被停止打断", my_run_id)
 
-            nav_env = os.environ.copy()
+            nav_env = network.child_env()
             nav_env["MPPI_NAV_CTL_NO_REPLACE"] = "1"
             nav_env["MPPI_NAV_CTL_RUN_ID"] = my_run_id
-            nav_env["ROS_DOMAIN_ID"] = self.ros_domain_id
-            nav_env["RMW_IMPLEMENTATION"] = self.rmw_implementation
             nav_cmd = (
                 f"source {shlex.quote(str(self.project_root / 'scripts/lib/navigation_session.bash'))} && "
                 f"start_navigation_session {shlex.quote(spec.nav_session_profile)} {shlex.quote(str(self.project_root))}"
@@ -546,6 +541,8 @@ class StackManager:
             )
 
         notes = list(ready_details)
+        if network.localhost_only == "1":
+            notes.append(f"仅本机 ROS 域 {network.domain_id}，本次启动未开启速度桥。")
         if livo_mode == "standard":
             notes.append("定位后端：standard（无内置 FAST-LIVO2 耗时诊断埋点）")
         elif livo_build_id:
@@ -746,6 +743,7 @@ class StackManager:
         )
 
         unclaimed = self._find_unclaimed_live_resources(owned)
+        network = self.network
 
         # Step 1: Verify Nav2 instance token FIRST, then cancel goals + deactivate lifecycle + observe zero /cmd_vel!
         nav_probe_state = TriState.ABSENT
@@ -774,6 +772,7 @@ class StackManager:
         if owned.nav_tmux_session and nav_identity_verified:
             _emit("[停机 2/5] 正在取消目标、封口生命周期入口并全窗复核 /cmd_vel 唯一连续零速...")
             stop_safety = self.ros_probe.cancel_deactivate_and_observe_zero_cmd_vel(
+                network=network,
                 expect_nav_services=True,
                 deactivate_lifecycle=True,
             )
@@ -899,7 +898,7 @@ class StackManager:
         # Step 3: Tri-state post-stop verification (probe failure is NEVER treated as clean!)
         _emit("[停机 4/5] 正在做停机后 ROS 图退出核验（确认 /cmd_vel 无残留发布者）...")
         t_post_0 = time.monotonic()
-        snap = self.ros_probe.snapshot(sample_topics=(), check_lifecycle=False)
+        snap = self.ros_probe.snapshot(sample_topics=(), check_lifecycle=False, network=network)
         step_timings.append(f"退出核验={time.monotonic() - t_post_0:.2f}s")
         if not snap.probe_ok:
             r = f"停机后 ROS 图核验失败（无法确认 /cmd_vel 已清空）：{snap.error}"
@@ -1121,7 +1120,8 @@ class StackManager:
         live_tmux = set(live_tmux_list)
         nav_conflicts = [f"导航 tmux 会话仍在运行：{s}" for s in MANAGED_NAV_SESSIONS if s in live_tmux]
 
-        snap = self.ros_probe.snapshot(sample_topics=(), check_lifecycle=False)
+        network = self.network
+        snap = self.ros_probe.snapshot(sample_topics=(), check_lifecycle=False, network=network)
         if not snap.probe_ok:
             return StackActionResult(
                 False,
@@ -1187,8 +1187,9 @@ class StackManager:
                 git_sha=git_sha,
                 git_dirty=git_dirty,
                 params_file=params_name,
-                ros_domain_id=self.ros_domain_id,
-                rmw_implementation=self.rmw_implementation,
+                ros_domain_id=network.domain_id,
+                rmw_implementation=network.rmw,
+                ros_localhost_only=network.localhost_only,
                 started_at=utc_now_iso(),
                 owned=OwnedResources(nav_tmux_session=nav_session),
             )
@@ -1207,15 +1208,10 @@ class StackManager:
                 or cur_st.phase in ("STOPPING", "IDLE")
             )
 
-        self.tmux.set_global_env("ROS_DOMAIN_ID", self.ros_domain_id)
-        self.tmux.set_global_env("RMW_IMPLEMENTATION", self.rmw_implementation)
-
         extra_arg = f" {shlex.quote(custom_params)}" if custom_params else ""
-        nav_env = os.environ.copy()
+        nav_env = network.child_env()
         nav_env["MPPI_NAV_CTL_NO_REPLACE"] = "1"
         nav_env["MPPI_NAV_CTL_RUN_ID"] = my_run_id
-        nav_env["ROS_DOMAIN_ID"] = self.ros_domain_id
-        nav_env["RMW_IMPLEMENTATION"] = self.rmw_implementation
         nav_cmd = (
             f"source {shlex.quote(str(self.project_root / 'scripts/lib/navigation_session.bash'))} && "
             f"start_navigation_session {shlex.quote(nav_profile)} {shlex.quote(str(self.project_root))}{extra_arg}"
@@ -1360,7 +1356,9 @@ class StackManager:
         )
         rec_unclaimed = bool(rec_running and not rec_instance_verified)
 
+        network = self.network
         snap = self.ros_probe.snapshot(
+            network=network,
             sample_topics=sample_topics,
             topic_age_limits=age_limits,
             sample_window_s=0.9,
@@ -1389,6 +1387,7 @@ class StackManager:
                 "probe_ok": snap.probe_ok,
                 "error": snap.error,
                 "ros_domain_id": snap.ros_domain_id,
+                "ros_localhost_only": network.localhost_only,
                 "rmw_implementation": snap.rmw_implementation,
                 "lifecycle_states": snap.lifecycle_states,
                 "cmd_vel_publishers": [
@@ -1418,14 +1417,12 @@ class StackManager:
     def _preview_start(
         self, spec: ProfileSpec, *, livo_mode: str, livo_build_id: Optional[str]
     ) -> StackActionResult:
-        steps = [
-            f"[预览 1] 启动定位后端 ({livo_mode})"
-            + (
-                f" build={livo_build_id}"
-                if livo_build_id
-                else f" -> {self.livo_dir / 'start_livo.sh'}"
-            ),
-        ]
+        network = self.network
+        steps = []
+        if network.localhost_only == "1":
+            steps.append(f"[本机隔离] {network.shell_setup()}，本命令不启动速度桥。")
+        livo_target = f"build={livo_build_id}" if livo_build_id else "livo_system (Livox → FAST-LIVO2 → PCL)"
+        steps.append(f"[预览 1] 启动定位后端 ({livo_mode}) -> {livo_target}")
         if spec.requires_elevation_container:
             steps.append(f"[预览 2] 启动容器 {ELEVATION_CONTAINER_NAME} -> raw_elevation.launch.py")
         steps.append(
@@ -1438,7 +1435,7 @@ class StackManager:
             True, "DRY_RUN", f"预览启动 {spec.label} 完成（未实际启动进程）。", details=steps
         )
 
-    def _detect_live_conflicts(self) -> tuple[str, List[str]]:
+    def _detect_live_conflicts(self, network: RosNetwork) -> tuple[str, List[str]]:
         conflicts: List[str] = []
 
         t_state, live_tmux_list, t_err = self.tmux.list_sessions_tristate()
@@ -1461,7 +1458,7 @@ class StackManager:
         if d_state == TriState.PRESENT:
             conflicts.append(f"高程图容器仍在运行：{ELEVATION_CONTAINER_NAME}")
 
-        snap = self.ros_probe.snapshot(sample_topics=(), check_lifecycle=False)
+        snap = self.ros_probe.snapshot(sample_topics=(), check_lifecycle=False, network=network)
         if not snap.probe_ok:
             return "PROBE_UNVERIFIABLE", [
                 f"启动前 ROS 图探针失败（无法确认 /cmd_vel 无外部占用）：{snap.error}"
@@ -1493,6 +1490,7 @@ class StackManager:
         self,
         run_id: str,
         *,
+        network: RosNetwork,
         should_abort: Optional[Callable[[], bool]] = None,
         progress_cb: Optional[Callable[[str], None]] = None,
     ) -> tuple[bool, Optional[str], str]:
@@ -1531,7 +1529,7 @@ class StackManager:
                     "-t",
                     f"{sid}:0.0",
                     f"source /opt/ros/humble/setup.bash && cd ~/wsnew/ws_livox && source install/setup.bash && "
-                    f"export ROS_DOMAIN_ID={shlex.quote(self.ros_domain_id)} RMW_IMPLEMENTATION={shlex.quote(self.rmw_implementation)} && "
+                    f"{network.shell_setup()} && "
                     "ros2 launch livox_ros_driver2 msg_MID360_launch.py",
                     "C-m",
                 ],
@@ -1550,7 +1548,7 @@ class StackManager:
                     "-t",
                     f"{sid}:0.1",
                     f"source /opt/ros/humble/setup.bash && cd ~/wsnew/ws_livox && source install/setup.bash && "
-                    f"export ROS_DOMAIN_ID={shlex.quote(self.ros_domain_id)} RMW_IMPLEMENTATION={shlex.quote(self.rmw_implementation)} && "
+                    f"{network.shell_setup()} && "
                     "ros2 launch fast_livo nav_test.py",
                     "C-m",
                 ],
@@ -1567,7 +1565,7 @@ class StackManager:
                     "-t",
                     f"{sid}:0.2",
                     f"source /opt/ros/humble/setup.bash && cd {shlex.quote(str(self.project_root))} && source install/setup.bash && "
-                    f"export ROS_DOMAIN_ID={shlex.quote(self.ros_domain_id)} RMW_IMPLEMENTATION={shlex.quote(self.rmw_implementation)} && "
+                    f"{network.shell_setup()} && "
                     "ros2 launch fishbot_navigation2 pcl_to_scan.launch.py",
                     "C-m",
                 ],
@@ -1948,6 +1946,7 @@ class StackManager:
         last_snap: Optional[RosGraphSnapshot] = None
         last_issues: List[str] = []
         age_limits = dict(spec.required_live_topic_limits)
+        network = self.network
         poll_idx = 0
         warned_imminent_rollback = False
 
@@ -1967,6 +1966,7 @@ class StackManager:
 
             poll_idx += 1
             snap = self.ros_probe.snapshot(
+                network=network,
                 sample_topics=spec.required_live_topics,
                 topic_age_limits=age_limits,
                 sample_window_s=1.0,

@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from dataclasses import asdict
 import fcntl
 import json
 import os
@@ -15,6 +16,7 @@ import threading
 import time
 from typing import Callable, Dict, List, Optional, Sequence
 import unittest
+from unittest.mock import patch
 
 import yaml
 
@@ -30,6 +32,7 @@ from nav_ctl.models import (  # noqa: E402
     RuntimeState,
     StopSafetyOutcome,
 )
+from nav_ctl.ros_network import RosNetwork  # noqa: E402
 from nav_ctl.ros_probe import (  # noqa: E402
     PublisherEndpoint,
     RosGraphSnapshot,
@@ -299,6 +302,7 @@ class FakeRosProbe:
         sample_window_s: float = 1.0,
         default_max_fresh_age_s: float = 1.0,
         check_lifecycle: bool = True,
+        network: Optional[RosNetwork] = None,
     ) -> RosGraphSnapshot:
         if self.on_snapshot_hook:
             self.on_snapshot_hook()
@@ -648,6 +652,113 @@ class NavCtlUnitTest(unittest.TestCase):
             livo_stop_grace_s=0.25,
             livo_pane_stagger_s=0.01,
         )
+
+    def test_obstacle_is_local_from_idle_through_recording_and_stop(self) -> None:
+        self._assert_local_stack("height_obstacle")
+
+    def test_height_jump_is_local_from_idle_through_recording_and_stop(self) -> None:
+        self._assert_local_stack("height_jump")
+
+    @patch.dict(os.environ, ROS_DOMAIN_ID="42", ROS_LOCALHOST_ONLY="0",
+                RMW_IMPLEMENTATION="rmw_fastrtps_cpp", CYCLONEDDS_URI="file:///wifi.xml",
+                MPPI_NAV_CTL_HEADLESS="0", MPPI_NAV_CTL_LIVO_MOCK_PANES="0")
+    def _assert_local_stack(self, profile: str) -> None:
+        runner = FakeSystemRunner()
+        graph = FakeRosProbe(runner)
+        probes = []
+
+        def simulate_worker(cmd, *, input, env, **kwargs):
+            request = json.loads(input)
+            op = request.pop("op")
+            probes.append((op, env, cmd[-1]))
+            if op == "snapshot":
+                result = graph.snapshot(**request)
+            else:
+                result = graph.cancel_deactivate_and_observe_zero_cmd_vel(**request)
+            return subprocess.CompletedProcess(cmd, 0, json.dumps({"ok": True, **asdict(result)}))
+
+        def manager():
+            return StackManager(
+                PROJECT_ROOT, self.store, runner=runner, livo_dir=self.livo_dir,
+                nav_stop_grace_s=0.01, livo_stop_grace_s=0.01, livo_pane_stagger_s=0.01,
+            )
+
+        def assert_local(env):
+            self.assertEqual(env["ROS_DOMAIN_ID"], "52")
+            self.assertEqual(env["ROS_LOCALHOST_ONLY"], "1")
+            self.assertEqual(env["RMW_IMPLEMENTATION"], "rmw_cyclonedds_cpp")
+            self.assertIn("MaxAutoParticipantIndex", env.get("CYCLONEDDS_URI", ""))
+            self.assertNotIn("wifi.xml", env.get("CYCLONEDDS_URI", ""))
+
+        # Only replace the external probe worker. Exercise the actual CLI/panel environment selection.
+        with patch("nav_ctl.ros_probe.subprocess", wraps=subprocess) as worker, \
+                patch.object(runner, "run", wraps=runner.run) as calls:
+            worker.run.side_effect = simulate_worker
+            mgr = manager()
+            idle = mgr.status()
+            start = mgr.start(profile, livo_wait_s=0, elevation_wait_s=0, readiness_timeout_s=3)
+            self.assertTrue(start.ok, start.message)
+            state = self.store.load()
+            live = manager().status()
+            recorder = BagRecorderManager(PROJECT_ROOT, self.store, runner=runner, min_free_gb=0)
+            recorder.toolkit_root = self.tmp_path / "toolkit"
+            recorder.toolkit_root.mkdir()
+            (recorder.toolkit_root / "config").symlink_to(PROJECT_ROOT / "nav_experiment_toolkit/config")
+            rec = recorder.start_recording()
+            self.assertTrue(rec.ok, rec.message)
+            manifest = json.loads(Path(rec.bag_dir + ".manifest.json").read_text())
+            stop = manager().stop()
+            self.assertTrue(stop.ok, stop.message)
+            after = mgr.status()
+            self.assertEqual([s["ros"]["ros_domain_id"] for s in (idle, live, after)], ["52"] * 3)
+            self.assertEqual(state.ros_domain_id, "52")
+            self.assertEqual(manifest["ros_domain_id"], "52")
+            self.assertEqual(manifest["ros_localhost_only"], "1")
+            self.assertIn("cancel_and_observe_zero", [op for op, _, _ in probes])
+            self.assertGreaterEqual(len(probes), 8)
+            for _, env, command in probes:
+                assert_local(env)
+                self.assertIn("MaxAutoParticipantIndex", command)
+                self.assertNotIn("wifi.xml", command)
+            nav_envs = [c.kwargs["env"] for c in calls.call_args_list
+                        if f"start_navigation_session {profile}" in " ".join(c.args[0])]
+            self.assertEqual(len(nav_envs), 1)
+            assert_local(nav_envs[0])
+
+        self.assertFalse(any(cmd[:3] == ["tmux", "set-environment", "-g"] for cmd in runner.commands))
+        bodies = [" ".join(cmd) for cmd in runner.commands
+                  if "ros2 launch" in " ".join(cmd) or "ros2 bag record" in " ".join(cmd)]
+        self.assertEqual(len(bodies), 5)  # Livox, LIO, PCL, elevation and recorder
+        for body in bodies:
+            self.assertIn("ROS_DOMAIN_ID=52", body)
+            self.assertIn("ROS_LOCALHOST_ONLY=1", body)
+            self.assertIn("RMW_IMPLEMENTATION=rmw_cyclonedds_cpp", body)
+            self.assertIn("MaxAutoParticipantIndex", body)
+            self.assertNotIn("wifi.xml", body)
+            self.assertNotIn("ROS_DOMAIN_ID=42", body)
+        self.assertEqual(os.environ["ROS_DOMAIN_ID"], "42")
+        self.assertEqual(os.environ["CYCLONEDDS_URI"], "file:///wifi.xml")
+
+    @patch.dict(os.environ, ROS_DOMAIN_ID="42", ROS_LOCALHOST_ONLY="0",
+                CYCLONEDDS_URI="file:///wifi.xml", RMW_IMPLEMENTATION="rmw_fastrtps_cpp")
+    def test_2d_and_draw_use_local_network_even_from_a_legacy_terminal(self) -> None:
+        for mode in ("2d", "draw"):
+            with self.subTest(mode=mode):
+                runner = FakeSystemRunner()
+                mgr = self._make_mgr(runner)
+                with patch.object(runner, "run", wraps=runner.run) as calls:
+                    start = mgr.start_nav_session_only(mode, allow_unvalidated_2d=True, readiness_timeout_s=3)
+                    self.assertTrue(start.ok, start.message)
+                    self.assertEqual(self.store.load().ros_domain_id, "52")
+                    self.assertEqual(self.store.load().ros_localhost_only, "1")
+                    nav_env, = [c.kwargs["env"] for c in calls.call_args_list
+                                if "start_navigation_session " in " ".join(c.args[0])]
+                    self.assertEqual(nav_env["ROS_DOMAIN_ID"], "52")
+                    self.assertEqual(nav_env["ROS_LOCALHOST_ONLY"], "1")
+                    self.assertIn("MaxAutoParticipantIndex", nav_env.get("CYCLONEDDS_URI", ""))
+                    self.assertNotIn("wifi.xml", nav_env.get("CYCLONEDDS_URI", ""))
+                    self.assertFalse(any(c[:3] == ["tmux", "set-environment", "-g"] for c in runner.commands))
+                    self.assertTrue(mgr.stop().ok)
 
     def test_short_lock_cloexec_and_corrupt_state_recovery(self) -> None:
         self.store.state_path.write_text("{corrupt-json!!", encoding="utf-8")
@@ -1845,6 +1956,7 @@ class NavCtlUnitTest(unittest.TestCase):
         self.assertIn("多个 /cmd_vel 发布端点", r3.message)
         mgr.stop()
 
+    @patch("nav_ctl.ros_network.NAVIGATION_NETWORK", RosNetwork("94", "rmw_cyclonedds_cpp", "1"))
     def test_isolated_domain_no_chassis_real_tmux_cold_start_stop_and_bag_finalize(self) -> None:
         """End-to-end no-chassis cold start -> record -> stop-all -> detached bag verify on isolated TMUX_TMPDIR + ROS_DOMAIN_ID=94."""
         dds_xml = PROJECT_ROOT / "src/fishbot_navigation2/config/nav_sim_fastdds.xml"
@@ -2004,7 +2116,7 @@ class NavCtlUnitTest(unittest.TestCase):
             os.environ["TMUX_TMPDIR"] = str(tmux_tmp)
             os.environ.pop("TMUX", None)
             os.environ["ROS_DOMAIN_ID"] = "94"
-            os.environ["ROS_LOCALHOST_ONLY"] = "0"
+            os.environ["ROS_LOCALHOST_ONLY"] = "1"
             os.environ["RMW_IMPLEMENTATION"] = "rmw_cyclonedds_cpp"
             os.environ["MPPI_NAV_CTL_HEADLESS"] = "1"
             os.environ["MPPI_NAV_CTL_LIVO_MOCK_PANES"] = "1"
@@ -2396,10 +2508,10 @@ class NavCtlUnitTest(unittest.TestCase):
         release_preflight = threading.Event()
         orig_detect = mgr._detect_live_conflicts
 
-        def _gated_detect() -> tuple[str, List[str]]:
+        def _gated_detect(network) -> tuple[str, List[str]]:
             entered_preflight.set()
             release_preflight.wait(timeout=5.0)
-            return orig_detect()
+            return orig_detect(network)
 
         mgr._detect_live_conflicts = _gated_detect  # type: ignore[method-assign]
         stale_out: Dict[str, Any] = {}
@@ -2631,10 +2743,10 @@ class NavCtlUnitTest(unittest.TestCase):
         release_pre = threading.Event()
         orig_detect = mgr._detect_live_conflicts
 
-        def _gated_detect():
+        def _gated_detect(network):
             entered_pre.set()
             release_pre.wait(timeout=5.0)
-            return orig_detect()
+            return orig_detect(network)
 
         mgr._detect_live_conflicts = _gated_detect  # type: ignore[method-assign]
         stale_out: Dict[str, Any] = {}
@@ -2689,10 +2801,10 @@ class NavCtlUnitTest(unittest.TestCase):
         entered_pre3 = threading.Event()
         release_pre3 = threading.Event()
 
-        def _gated_detect3():
+        def _gated_detect3(network):
             entered_pre3.set()
             release_pre3.wait(timeout=5.0)
-            return orig_detect()
+            return orig_detect(network)
 
         mgr._detect_live_conflicts = _gated_detect3  # type: ignore[method-assign]
         stale_out3: Dict[str, Any] = {}
@@ -2747,9 +2859,9 @@ class NavCtlUnitTest(unittest.TestCase):
         entered_pre4 = threading.Event()
         release_pre4 = threading.Event()
 
-        def _gated_detect4():
+        def _gated_detect4(network):
             # Simulate preflight already succeeded BEFORE r_cf started, then paused right before short_lock!
-            res_empty = orig_detect()
+            res_empty = orig_detect(network)
             entered_pre4.set()
             release_pre4.wait(timeout=5.0)
             return res_empty
