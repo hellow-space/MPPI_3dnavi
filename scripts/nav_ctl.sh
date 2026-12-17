@@ -12,8 +12,7 @@ if [[ -r "${PROJECT_ROOT}/install/setup.bash" ]]; then
     source "${PROJECT_ROOT}/install/setup.bash"
 fi
 
-export ROS_DOMAIN_ID="${ROS_DOMAIN_ID:-42}"
-export RMW_IMPLEMENTATION="${RMW_IMPLEMENTATION:-rmw_cyclonedds_cpp}"
+source "$SCRIPT_DIR/lib/ros_network.bash" navigation
 export PYTHONPATH="${SCRIPT_DIR}${PYTHONPATH:+:${PYTHONPATH}}"
 
 exec python3 -m nav_ctl.cli --project-root "${PROJECT_ROOT}" "$@"

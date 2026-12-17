@@ -55,9 +55,8 @@ cd "$PROJECT_ROOT"
 # ROS 的 setup 脚本可能引用未定义变量，因此本脚本不启用 set -u。
 run source /opt/ros/humble/setup.bash
 run source install/setup.bash
-export ROS_DOMAIN_ID=42
-export RMW_IMPLEMENTATION=rmw_cyclonedds_cpp
-echo "ROS_DOMAIN_ID=$ROS_DOMAIN_ID  RMW_IMPLEMENTATION=$RMW_IMPLEMENTATION"
+source "$PROJECT_ROOT/scripts/lib/ros_network.bash" navigation
+echo "仅本机，/cmd_vel 不转发。$MPPI_ROS_SETUP"
 
 # 在任何启动操作前检查，避免原版脚本直接杀旧会话的行为。
 if ! "$DRY_RUN"; then
@@ -125,10 +124,10 @@ echo "本次计时目录：$RUN_DIR（节点在其中创建 run_*/events.csv）"
 
 # 现有 tmux 服务端可能保留旧环境；各个进程在自身命令中明确设置 ROS 参数。
 # exec + remain-on-exit 让 stop 脚本可以确认窗格内 launch 真正退出。
-COMMON_ENV='source /opt/ros/humble/setup.bash && source /home/nvidia/wsnew/ws_livox/install/setup.bash && export ROS_DOMAIN_ID=42 RMW_IMPLEMENTATION=rmw_cyclonedds_cpp'
+COMMON_ENV="source /opt/ros/humble/setup.bash && source /home/nvidia/wsnew/ws_livox/install/setup.bash && $MPPI_ROS_SETUP"
 DRIVER_BODY="$COMMON_ENV"' && cd /home/nvidia/wsnew/ws_livox && exec ros2 launch livox_ros_driver2 msg_MID360_launch.py'
 LIO_BODY="$COMMON_ENV"' && export AMENT_PREFIX_PATH="$1:${AMENT_PREFIX_PATH:-}" FASTLIVO_TIMING_DIR="$2" && cd /home/nvidia/wsnew/ws_livox && test "$(ros2 pkg prefix fast_livo)" = "$1" && exec ros2 launch fast_livo nav_test.py'
-PCL_BODY='source /opt/ros/humble/setup.bash && cd /home/nvidia/MPPI_3dnavi && source install/setup.bash && export ROS_DOMAIN_ID=42 RMW_IMPLEMENTATION=rmw_cyclonedds_cpp && exec ros2 launch fishbot_navigation2 pcl_to_scan.launch.py'
+PCL_BODY="source /opt/ros/humble/setup.bash && cd /home/nvidia/MPPI_3dnavi && source install/setup.bash && $MPPI_ROS_SETUP && exec ros2 launch fishbot_navigation2 pcl_to_scan.launch.py"
 printf -v DRIVER_COMMAND '%q ' bash -c "$DRIVER_BODY"
 printf -v LIO_COMMAND '%q ' bash -c "$LIO_BODY" bash "$DIAG_PREFIX" "$RUN_DIR"
 printf -v PCL_COMMAND '%q ' bash -c "$PCL_BODY"
@@ -183,26 +182,11 @@ else
         exit "$ELEV_RC"
     fi
     if [[ "${MPPI_NAV_CTL_HEADLESS:-0}" != "1" ]]; then
-        elevation_command=$(cat <<'COMMAND'
-exec docker exec -it elevation_env bash -lc '
-cd /root/elevation_map &&
-source /opt/ros/humble/setup.bash &&
-source install/setup.bash &&
-export ROS_DOMAIN_ID=42 &&
-export RMW_IMPLEMENTATION=rmw_cyclonedds_cpp &&
-exec ros2 launch elevation_mapping_cupy raw_elevation.launch.py
-'
-COMMAND
-        )
-        gnome-terminal --window --title='Elevation Map' -- bash -c "$elevation_command"
+        launch_elevation_terminal
     fi
     sleep "$ELEVATION_WAIT_SECONDS"
 fi
 
-if ! "$DRY_RUN"; then
-    tmux set-environment -g ROS_DOMAIN_ID "$ROS_DOMAIN_ID"
-    tmux set-environment -g RMW_IMPLEMENTATION "$RMW_IMPLEMENTATION"
-fi
 echo '[3/3] 启动 HeightJump 导航（独立导航窗口）'
 MPPI_NAV_CTL_NO_REPLACE=1 run start_navigation_session height_jump "$PROJECT_ROOT"
 

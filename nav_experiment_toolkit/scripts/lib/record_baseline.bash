@@ -1,6 +1,7 @@
 # 调用入口传入录制模式和保存目录。
 PROFILE=$1
 OUT_ROOT=$2
+source "$(dirname -- "${BASH_SOURCE[0]}")/../../../scripts/lib/ros_network.bash" navigation
 STAMP="$(date +'%Y-%m-%d_%H-%M-%S')"
 OUT_DIR="${OUT_ROOT}/nav_baseline_${STAMP}"
 

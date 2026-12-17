@@ -8,6 +8,7 @@ fi
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+source "$ROOT_DIR/../scripts/lib/ros_network.bash" replay
 RVIZ="${ROOT_DIR}/config/nav_replay.rviz"
 ROBOT_URDF="${ROOT_DIR}/../src/fishbot_navigation2/urdf/navigation_footprint.urdf"
 
@@ -48,7 +49,7 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
-echo "Starting RViz standard replay..."
+echo "Starting RViz standard replay (ROS_DOMAIN_ID=$ROS_DOMAIN_ID, localhost only)..."
 rviz2 -d "$RVIZ" --ros-args -p use_sim_time:=true &
 RVIZ_PID=$!
 "$ROBOT_STATE_PUBLISHER" --ros-args \

@@ -55,6 +55,7 @@ def run_record_script(script, published_topics):
         ros2.write_text(
             "#!/usr/bin/env bash\n"
             "set -euo pipefail\n"
+            '[[ $ROS_DOMAIN_ID == 52 && $ROS_LOCALHOST_ONLY == 1 && ${CYCLONEDDS_URI:-} == *MaxAutoParticipantIndex* && ${CYCLONEDDS_URI:-} != *wifi.xml* && $RMW_IMPLEMENTATION == rmw_cyclonedds_cpp ]] || exit 89\n'
             "if [[ \"${1:-}\" == topic && \"${2:-}\" == list ]]; then\n"
             "  printf '%s\\n' \"$FAKE_PUBLISHED_TOPICS\"\n"
             "elif [[ \"${1:-}\" == bag && \"${2:-}\" == record ]]; then\n"
@@ -67,7 +68,8 @@ def run_record_script(script, published_topics):
         )
         ros2.chmod(0o755)
 
-        env = os.environ.copy()
+        env = dict(os.environ, ROS_DOMAIN_ID="42", ROS_LOCALHOST_ONLY="0",
+                   CYCLONEDDS_URI="file:///wifi.xml", RMW_IMPLEMENTATION="rmw_fastrtps_cpp")
         env["PATH"] = f"{bin_path}:{env['PATH']}"
         env["FAKE_CALL_LOG"] = str(call_log)
         env["FAKE_PUBLISHED_TOPICS"] = "\n".join(published_topics)
@@ -125,7 +127,7 @@ def display_topics(config):
     return topics
 
 
-def run_elevation_replay():
+def run_replay(script):
     with tempfile.TemporaryDirectory() as temp_dir:
         temp_path = Path(temp_dir)
         bag_path = temp_path / "bag"
@@ -180,6 +182,12 @@ def run_elevation_replay():
             "exit 1\n",
             encoding="utf-8",
         )
+        for executable in (rsp, bin_path / "rviz2", bin_path / "ros2"):
+            executable.write_text(executable.read_text().replace(
+                "#!/usr/bin/env bash\n",
+                "#!/usr/bin/env bash\n"
+                '[[ $ROS_DOMAIN_ID == 43 && $ROS_LOCALHOST_ONLY == 1 && ${CYCLONEDDS_URI:-} == *MaxAutoParticipantIndex* && ${CYCLONEDDS_URI:-} != *wifi.xml* && $RMW_IMPLEMENTATION == rmw_cyclonedds_cpp ]] || exit 89\n',
+            ))
         for executable in (rsp, bin_path / "rviz2", bin_path / "ros2", bin_path / "sleep"):
             executable.chmod(0o755)
 
@@ -189,9 +197,10 @@ def run_elevation_replay():
         env["FAKE_RVIZ_LOG"] = str(rviz_log)
         env["FAKE_RSP_LOG"] = str(rsp_log)
         env["FAKE_ROS2_LOG"] = str(ros2_log)
-        env["ROS_DOMAIN_ID"] = "42"
+        env.update(ROS_DOMAIN_ID="52", ROS_LOCALHOST_ONLY="0", CYCLONEDDS_URI="file:///wifi.xml",
+                   RMW_IMPLEMENTATION="rmw_fastrtps_cpp")
         result = subprocess.run(
-            [str(ELEVATION_REPLAY), str(bag_path)],
+            [str(script), str(bag_path)],
             check=False,
             env=env,
             capture_output=True,
@@ -310,8 +319,16 @@ class NavigationRecordingProfilesTest(unittest.TestCase):
             "rviz_default_plugins/TopDownOrtho",
         )
 
+    def test_regular_replay_keeps_all_processes_in_local_domain_43(self):
+        result, calls = run_replay(TOOLKIT_ROOT / "scripts" / "replay_nav_rviz.sh")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(f"rviz2 -d {BASELINE_RVIZ}", calls)
+        self.assertIn("robot_state_publisher --ros-args", calls)
+        self.assertIn("domain=43", calls)
+        self.assertIn("ros2 bag play", calls)
+
     def test_elevation_replay_uses_only_the_elevation_rviz_template(self):
-        result, calls = run_elevation_replay()
+        result, calls = run_replay(ELEVATION_REPLAY)
 
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn(f"rviz2 -d {ELEVATION_RVIZ}", calls)

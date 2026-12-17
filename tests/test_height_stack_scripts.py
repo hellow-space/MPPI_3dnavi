@@ -28,7 +28,7 @@ class HeightStackTest(unittest.TestCase):
                     line for line in result.stdout.splitlines() if line.startswith("[预览]")
                 ]
                 stages = [
-                    "start_livo.sh",
+                    "livo_system",
                     "raw_elevation.launch.py",
                     f"start_navigation_session {profile} ",
                 ]
@@ -36,6 +36,23 @@ class HeightStackTest(unittest.TestCase):
                     [stage for command in commands for stage in stages if stage in command],
                     stages,
                 )
+                self.assertIn("ROS_DOMAIN_ID=52", result.stdout)
+                self.assertIn("ROS_LOCALHOST_ONLY=1", result.stdout)
+                self.assertNotIn("ROS_DOMAIN_ID=42", result.stdout)
+                self.assertNotIn("start_livo.sh", result.stdout)
+
+    def test_obstacle_cli_preview_shows_managed_local_stack(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            result = subprocess.run(
+                [SCRIPTS / "nav_ctl.sh", "--state-dir", tmp, "start", "height_obstacle", "--dry-run"],
+                env=dict(os.environ, ROS_DOMAIN_ID="42", ROS_LOCALHOST_ONLY="0",
+                         CYCLONEDDS_URI="file:///wifi.xml", RMW_IMPLEMENTATION="rmw_fastrtps_cpp"),
+                check=True, capture_output=True, text=True,
+            )
+            self.assertIn("livo_system", result.stdout)
+            self.assertIn("ROS_DOMAIN_ID=52", result.stdout)
+            self.assertIn("ROS_LOCALHOST_ONLY=1", result.stdout)
+            self.assertNotIn("start_livo.sh", result.stdout)
 
     def test_stop_does_not_kill_unclaimed_shared_container(self):
         """Ordinary stop_all_height_*.sh must NOT blindly stop an unclaimed elevation_env container."""

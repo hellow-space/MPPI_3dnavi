@@ -4,6 +4,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+source "$ROOT_DIR/../scripts/lib/ros_network.bash" navigation
 OUT_ROOT="${ROOT_DIR}/bags/nav_elevation"
 STAMP="$(date +'%Y-%m-%d_%H-%M-%S')"
 OUT_DIR="${OUT_ROOT}/nav_elevation_${STAMP}"

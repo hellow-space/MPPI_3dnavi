@@ -17,9 +17,8 @@ if [ ! -f "$1/metadata.yaml" ]; then
 fi
 BAG="$(realpath "$1")"
 
-# 与实机导航使用的域 42 分开，RViz 和模型发布器继承同一个回放域。
-export ROS_DOMAIN_ID=43
-export RMW_IMPLEMENTATION=rmw_cyclonedds_cpp
+# RViz、模型发布器和播放器均使用独立的本机回放域。
+source "$ROOT_DIR/../scripts/lib/ros_network.bash" replay
 
 for required_file in "$RVIZ" "$ROBOT_URDF"; do
   if [ ! -f "$required_file" ]; then

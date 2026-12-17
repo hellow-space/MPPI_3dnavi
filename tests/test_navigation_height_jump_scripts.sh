@@ -4,6 +4,8 @@ set -euo pipefail
 
 PROJECT_ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 # 直接验证全栈入口使用的导航步骤，避免启动雷达和 Docker。
+export ROS_DOMAIN_ID=42 RMW_IMPLEMENTATION=rmw_cyclonedds_cpp ROS_LOCALHOST_ONLY=0
+unset FASTRTPS_DEFAULT_PROFILES_FILE SKIP_DEFAULT_XML
 start_navigation() {
     bash -euo pipefail -c '
         source "$1"
@@ -111,11 +113,14 @@ FAKE_CALL_LOG="$CALL_LOG" PATH="$FAKE_BIN:$PATH" \
 
 assert_log_contains 'tmux new-session -d -s mppi_nav_height_jump -n main'
 assert_log_count 2 'tmux split-window'
+expected_setup='source /opt/ros/humble/setup.bash && source install/setup.bash && export ROS_DOMAIN_ID=52 RMW_IMPLEMENTATION=rmw_cyclonedds_cpp ROS_LOCALHOST_ONLY=1 CYCLONEDDS_URI="<CycloneDDS><Domain><Discovery><ParticipantIndex>auto</ParticipantIndex><MaxAutoParticipantIndex>64</MaxAutoParticipantIndex></Discovery></Domain></CycloneDDS>"'
 printf -v expected_navigation '%q' \
-    "ros2 launch fishbot_navigation2 navigation2.launch.py params_file:=$PROJECT_ROOT/src/fishbot_navigation2/config/nav2_params_height_jump.yaml"
-printf -v expected_guard '%q' "source install/setup.bash && ros2 run fishbot_navigation2 keep_zero.py"
+    "$expected_setup && ros2 launch fishbot_navigation2 navigation2.launch.py params_file:=$PROJECT_ROOT/src/fishbot_navigation2/config/nav2_params_height_jump.yaml"
+assert_log_count 3 'ROS_DOMAIN_ID=52'
+assert_log_not_contains 'ROS_DOMAIN_ID=42'
+printf -v expected_guard '%q' "$expected_setup && ros2 run fishbot_navigation2 keep_zero.py"
 printf -v expected_initial_pose '%q' \
-    "source install/setup.bash && ros2 run fishbot_navigation2 initial_pose_tf.py"
+    "$expected_setup && ros2 run fishbot_navigation2 initial_pose_tf.py"
 assert_log_contains \
     "tmux send-keys -t mppi_nav_height_jump:0.0 $expected_navigation C-m"
 assert_log_contains \

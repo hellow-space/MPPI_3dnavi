@@ -1,5 +1,13 @@
 # Navigation Experiment Toolkit
 
+导航、录包和录制前检查使用本机 52 域。两套 RViz 回放脚本把播放器、RViz 和机器人模型发布器一起放在本机 43 域。回放不连接[独立速度桥](../scripts/cmd_vel_bridge/README.md)。历史包可按原路径使用。
+
+Jetson 的交互式 Bash 直接输入 `ros2 bag play` 时自动使用 43，其他命令仍使用终端原来的域。独立脚本、`timeout ros2 ...` 或直接调用可执行文件会绕过交互式别名。手写回放命令时可以在项目根目录执行以下命令，作用范围仅为子 shell。
+
+```bash
+(source scripts/lib/ros_network.bash replay && ros2 bag play "$BAG" --clock)
+```
+
 这套工具把一次导航实验完整闭环成：
 
 ```text

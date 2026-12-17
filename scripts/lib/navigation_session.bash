@@ -43,6 +43,9 @@ start_navigation_session() {
     esac
     printf -v quoted_root '%q' "$project_root"
 
+    local ROS_DOMAIN_ID ROS_LOCALHOST_ONLY RMW_IMPLEMENTATION CYCLONEDDS_URI MPPI_ROS_SETUP
+    source "$(dirname -- "${BASH_SOURCE[0]}")/ros_network.bash" navigation || return 1
+
     local session_target="$session"
     local created_token=""
     if [[ "${MPPI_NAV_CTL_NO_REPLACE:-0}" == "1" ]]; then
@@ -80,29 +83,13 @@ start_navigation_session() {
     tmux split-window -v -t "${session_target}:0.1"
     tmux select-layout -t "${session_target}:0" tiled
 
-    local ros_env_prefix="source /opt/ros/humble/setup.bash && source install/setup.bash"
-    if [[ -n "${ROS_DOMAIN_ID:-}" ]]; then
-        ros_env_prefix+=" && export ROS_DOMAIN_ID=$(printf '%q' "$ROS_DOMAIN_ID")"
-    fi
-    if [[ -n "${RMW_IMPLEMENTATION:-}" ]]; then
-        ros_env_prefix+=" && export RMW_IMPLEMENTATION=$(printf '%q' "$RMW_IMPLEMENTATION")"
-    fi
-    if [[ -n "${ROS_LOCALHOST_ONLY:-}" ]]; then
-        ros_env_prefix+=" && export ROS_LOCALHOST_ONLY=$(printf '%q' "$ROS_LOCALHOST_ONLY")"
-    fi
-    if [[ -n "${FASTRTPS_DEFAULT_PROFILES_FILE:-}" ]]; then
-        ros_env_prefix+=" && export FASTRTPS_DEFAULT_PROFILES_FILE=$(printf '%q' "$FASTRTPS_DEFAULT_PROFILES_FILE")"
-    fi
-    if [[ -n "${SKIP_DEFAULT_XML:-}" ]]; then
-        ros_env_prefix+=" && export SKIP_DEFAULT_XML=$(printf '%q' "$SKIP_DEFAULT_XML")"
-    fi
+    local ros_env_prefix="source /opt/ros/humble/setup.bash && source install/setup.bash && $MPPI_ROS_SETUP"
 
     # pane 0：Nav2
     tmux select-pane -t "${session_target}:0.0" -T "Navigation ${label}"
     tmux send-keys -t "${session_target}:0.0" "cd $quoted_root" C-m
-    tmux send-keys -t "${session_target}:0.0" "$ros_env_prefix" C-m
-    tmux send-keys -t "${session_target}:0.0" \
-        "ros2 launch fishbot_navigation2 ${launch_file} params_file:=$quoted_root/src/fishbot_navigation2/config/${params_file}" C-m
+    local nav_cmd="ros2 launch fishbot_navigation2 ${launch_file} params_file:=$quoted_root/src/fishbot_navigation2/config/${params_file}"
+    tmux send-keys -t "${session_target}:0.0" "$ros_env_prefix && $nav_cmd" C-m
 
     local nodes=(keep_zero initial_pose_tf)
     if [[ $profile == with_tf ]]; then

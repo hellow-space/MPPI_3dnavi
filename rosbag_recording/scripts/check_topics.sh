@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -u
+source "$(dirname -- "${BASH_SOURCE[0]}")/../../scripts/lib/ros_network.bash" navigation || exit 1
 
 echo "=========================================="
 echo " ROS2 recording topic check"

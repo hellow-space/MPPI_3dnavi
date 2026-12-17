@@ -50,8 +50,12 @@ esac''',
                               env=dict(self.env, **env), text=True, capture_output=True)
 
     def test_start_preview_has_no_side_effects(self):
-        result = self.run_script("start_all_height_jump_timing.sh", "--dry-run")
+        result = self.run_script("start_all_height_jump_timing.sh", "--dry-run",
+                                 ROS_DOMAIN_ID="42", ROS_LOCALHOST_ONLY="0", CYCLONEDDS_URI="file:///wifi.xml")
         self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("ROS_DOMAIN_ID=42", result.stdout)
+        self.assertGreaterEqual(result.stdout.count("ROS_DOMAIN_ID=52"), 5)
+        self.assertGreaterEqual(result.stdout.count("ROS_LOCALHOST_ONLY=1"), 5)
         self.assertIn("fastlivo_timing_install/on_optimized_0b4da33", result.stdout)
         self.assertIn("livo_system_timing", result.stdout)
         self.assertFalse((self.base / "data").exists())
@@ -99,7 +103,7 @@ esac''',
         self.assertEqual(checked.returncode, 0, checked.stderr)
         self.assertIn("SELECTED=/home/nvidia/.cache/fastlivo_timing_install/on_optimized_0b4da33", checked.stdout)
         self.assertIn(f"DATA={self.base / 'data'}/session_", checked.stdout)
-        self.assertIn("ROS=42", checked.stdout)
+        self.assertIn("ROS=52", checked.stdout)
 
     def test_stop_timeout_preserves_session_and_reports_failure(self):
         result = self.run_script("stop_all_height_jump_timing.sh", SESSION_EXISTS="1", PANE_DEAD="0")

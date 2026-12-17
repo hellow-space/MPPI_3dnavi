@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 set -u
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+source "$SCRIPT_DIR/../../scripts/lib/ros_network.bash" navigation || exit 1
 
 PROFILE="${1:-baseline}"
 if [[ $# -gt 1 || ( "$PROFILE" != baseline && "$PROFILE" != elevation ) ]]; then
@@ -15,7 +17,6 @@ REQ=(
 )
 
 if [[ "$PROFILE" == elevation ]]; then
-  SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
   source "${SCRIPT_DIR}/../config/elevation_recording_topics.sh"
   REQ=("${ELEVATION_REQUIRED_TOPICS[@]}")
 fi

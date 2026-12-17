@@ -50,8 +50,7 @@ if [[ -r "$PROJECT_ROOT/install/setup.bash" ]]; then
     source "$PROJECT_ROOT/install/setup.bash"
     set -u
 fi
-export ROS_DOMAIN_ID="${ROS_DOMAIN_ID:-42}"
-export RMW_IMPLEMENTATION="${RMW_IMPLEMENTATION:-rmw_cyclonedds_cpp}"
+source "$PROJECT_ROOT/scripts/lib/ros_network.bash" navigation || exit 1
 export PYTHONPATH="$PROJECT_ROOT/scripts${PYTHONPATH:+:$PYTHONPATH}"
 
 exec python3 -m nav_ctl.cli --project-root "$PROJECT_ROOT" stop "${EXTRA_ARGS[@]}"

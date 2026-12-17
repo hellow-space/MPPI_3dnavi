@@ -21,7 +21,8 @@ FAST-LIVO 重启或 `camera_init` 原点重置后，先停止/取消导航，再
 
 ```bash
 source /opt/ros/humble/setup.bash
-export ROS_DOMAIN_ID=42
+unset CYCLONEDDS_URI
+export ROS_DOMAIN_ID=52 ROS_LOCALHOST_ONLY=1
 export RMW_IMPLEMENTATION=rmw_cyclonedds_cpp
 ros2 service call /initial_pose_tf/reset std_srvs/srv/Trigger '{}'
 ```
